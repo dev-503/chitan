@@ -1,0 +1,127 @@
+import { bump, one, q, usageToday, type Conversation, type Message, type Role, type Status } from "./db";
+import { agentsOnline, settings } from "./settings";
+import { faqAnswer, retrieve } from "./search";
+import { wantsHuman } from "./text";
+import { streamReply, type AiResult } from "./ai";
+import { searchKey, scrubQuery, webSearch } from "./websearch";
+import { checkOutput, isAttack } from "./guard";
+import { allow } from "./ratelimit";
+import { aiConfig, aiError } from "./aiconfig";
+
+export const conversation = (id: string) => one<Conversation>("SELECT * FROM conversations WHERE id=$1", [id]);
+export const publicConversation = <T extends Conversation>(c: T) => {
+  const { token_hash: _, ...rest } = c;
+  return rest;
+};
+export const messagesAfter = (id: string, after = 0) =>
+  q<Message>("SELECT * FROM messages WHERE conversation_id=$1 AND id>$2 ORDER BY id LIMIT 500", [id, after]);
+
+export async function addMessage(id: string, role: Role, text: string): Promise<Message> {
+  const now = Date.now();
+  const [m] = await q<Message>(
+    "INSERT INTO messages(conversation_id,role,text,created_at) VALUES($1,$2,$3,$4) RETURNING *", [id, role, text, now]);
+  await q("UPDATE conversations SET updated_at=$2, unread=unread+$3 WHERE id=$1", [id, now, role === "user" ? 1 : 0]);
+  return m;
+}
+
+export const setStatus = (id: string, status: Status, reason = "") =>
+  q("UPDATE conversations SET status=$2, handoff_reason=$3, updated_at=$4 WHERE id=$1", [id, status, reason, Date.now()]);
+
+/** انتقال اتمیک به صف پشتیبانی؛ دوباره‌کاری ندارد */
+export async function handoff(id: string, reason: string): Promise<Message[]> {
+  const [c] = await q<{ contact: string }>(
+    `UPDATE conversations SET status='waiting', handoff_reason=$2, updated_at=$3
+     WHERE id=$1 AND status IN ('ai','closed') RETURNING contact`, [id, reason, Date.now()]);
+  if (!c) return [];
+  await bump("handoff");
+  const s = await settings();
+  const offline = !c.contact && !(await agentsOnline());
+  return [await addMessage(id, "system", offline ? `${s.handoffMessage}\n${s.offlineMessage}` : s.handoffMessage)];
+}
+
+/** قفل هر گفتگو تا دو پاسخ هم‌زمان ساخته نشود (منقضی‌شونده) */
+export async function lock(id: string) {
+  const now = Date.now();
+  const rows = await q("UPDATE conversations SET busy_until=$2 WHERE id=$1 AND busy_until<$3 RETURNING id", [id, now + 60_000, now]);
+  return rows.length > 0;
+}
+
+/** منطق اصلی: سؤال متداول ← هوش مصنوعی ← پشتیبان انسانی. پیش از فراخوانی باید lock گرفته شود. */
+export async function respond(id: string, text: string, emit: (event: string, data: unknown) => void) {
+  try {
+    if ((await conversation(id))?.status === "closed") await setStatus(id, "ai");
+    emit("message", await addMessage(id, "user", text));
+    const status = async () => (await conversation(id))?.status;
+    if ((await status()) !== "ai") return;
+
+    const toHuman = async (reason: string) => {
+      (await handoff(id, reason)).forEach((m) => emit("message", m));
+      emit("status", { status: await status(), online: await agentsOnline() });
+    };
+    if (wantsHuman(text)) return await toHuman("درخواست کاربر");
+
+    const ready = await faqAnswer(text);
+    if (ready) { await bump("direct"); emit("message", await addMessage(id, "ai", ready)); return; }
+
+    const s = await settings();
+    const reply = async (body: string) => emit("message", await addMessage(id, "ai", body));
+    if (isAttack(text)) { await bump("blocked"); return await reply(s.refusalMessage); }
+    if (!s.aiEnabled) return await toHuman("هوش مصنوعی خاموش است");
+    if ((await usageToday("ai")) >= s.dailyAiLimit) return await toHuman("سقف روزانهٔ هوش مصنوعی");
+    if (!(await allow(`ai:${id}`, s.perChatLimit, 86_400))) return await toHuman("سقف پیام هوشمند این گفتگو");
+
+    const history = await q<Message>(
+      "SELECT * FROM (SELECT * FROM messages WHERE conversation_id=$1 ORDER BY id DESC LIMIT 8) h ORDER BY id", [id]);
+    // سؤال قبلی کاربر هم در جستجو لحاظ می‌شود تا پرسش‌های دنباله‌دار گم نشوند
+    const query = history.filter((m) => m.role === "user").slice(-2).map((m) => m.text).join(" ");
+    const ownSites = [s.sitemapUrl, ...s.allowedOrigins.split(/[\s,]+/)].filter(Boolean);
+    await bump("ai");
+    try {
+      const ai = await aiConfig();
+      const context = await retrieve(query);
+      const deadline = Date.now() + 50_000;
+      const key = s.webSearch ? (await searchKey()).key : "";
+      const canSearch = !!key && (await usageToday("search")) < s.webDailyLimit;
+
+      // فقط کلمه‌های کامل و بررسی‌شده به کاربر استریم می‌شوند
+      let sent = "";
+      const onText = (soFar: string) => {
+        const safe = checkOutput(soFar.slice(0, soFar.search(/\S*$/)), ownSites);
+        if (safe && safe.length > sent.length && safe.startsWith(sent)) { emit("delta", { t: safe.slice(sent.length) }); sent = safe; }
+      };
+
+      let result: AiResult = await streamReply(s, ai, { context, canSearch }, history, onText, deadline);
+      let searched = false;
+      if (result.action === "search" && canSearch) {
+        const term = scrubQuery(result.query);
+        if (term) {
+          emit("searching", {});
+          await bump("search");
+          const web = await webSearch(term, key).catch((e) => { console.error("[search]", e.message); return ""; });
+          if (web) {
+            searched = true;
+            result = await streamReply(s, ai, { context, web }, history, onText, deadline);
+          }
+        }
+      }
+      // اگر در این فاصله پشتیبان وارد شد، پاسخ AI دور ریخته می‌شود
+      if ((await status()) !== "ai") return emit("reset", {});
+      const output = result.text ? checkOutput(result.text, ownSites) : "";
+      if (result.action === "offtopic" || output === null) {
+        await bump("blocked");
+        emit("reset", {});
+        return await reply(s.refusalMessage);
+      }
+      if (output) await reply(searched ? `${output}\n\nℹ️ توضیح فنی بر اساس جستجوی وب است.` : output);
+      else emit("reset", {});
+      // درخواست جستجوی اجرا نشده یا تکراری هم به کارشناس می‌رسد
+      if (result.action) await toHuman("هوش مصنوعی پاسخ را نمی‌دانست");
+    } catch (e) {
+      console.error("[ai]", e instanceof Error ? e.message : e);
+      emit("reset", {});
+      if ((await status()) === "ai") await toHuman(aiError(e));
+    }
+  } finally {
+    await q("UPDATE conversations SET busy_until=0 WHERE id=$1", [id]);
+  }
+}
