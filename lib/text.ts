@@ -13,15 +13,23 @@ export function normalize(s: string): string {
 }
 
 const STOP = new Set(normalize("و در به از که را با برای این آن است هست من تو ما شما یک چه می ها های آیا لطفا سلام شود شد کنم کنید دارم دارید دارد داری چطور چگونه چقدر چند یا تا هم اگر خود می‌خوام میخوام خواهم قیمت موجود the a an is are of to in and or").split(" "));
-export const tokens = (s: string) => [...new Set(normalize(s).split(" ").filter((t) => t.length > 1 && !STOP.has(t)))];
+const tokensOf = (normalized: string) => [...new Set(normalized.split(" ").filter((t) => t.length > 1 && !STOP.has(t)))];
+export const tokens = (s: string) => tokensOf(normalize(s));
+
+/** متنِ یک بار پردازش‌شده؛ برای مقایسه‌های تکراری */
+export type Prepared = { n: string; t: Set<string> };
+export const prepare = (s: string): Prepared => {
+  const n = normalize(s);
+  return { n, t: new Set(tokensOf(n)) };
+};
 
 /** شباهت دو پرسش (۰ تا ۱) برای پاسخ فوری سؤالات متداول */
-export function similarity(a: string, b: string) {
-  if (normalize(a) === normalize(b)) return 1;
-  const x = tokens(a), y = tokens(b);
-  if (x.length < 2 || y.length < 2) return 0;
-  const common = x.filter((t) => y.includes(t)).length;
-  return common / (x.length + y.length - common);
+export function similarity(x: Prepared, y: Prepared) {
+  if (x.n === y.n) return 1;
+  if (x.t.size < 2 || y.t.size < 2) return 0;
+  let common = 0;
+  for (const w of x.t) if (y.t.has(w)) common++;
+  return common / (x.t.size + y.t.size - common);
 }
 
 const HUMAN = "(پشتیبان|اپراتور|کارشناس|انسان|ادم واقعی)";

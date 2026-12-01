@@ -29,3 +29,20 @@ export function checkOutput(text: string, ownSites: string[]): string | null {
     return own.some((o) => h === o || h.endsWith(`.${o}`)) ? url : "[لینک حذف شد]";
   });
 }
+
+/**
+ * خروجی در حال تولید: فقط کلمه‌های تازه و کامل بررسی و فرستاده می‌شوند، نه کل متن از ابتدا.
+ * با دیدن محتوای ممنوع، ادامهٔ استریم متوقف می‌شود.
+ */
+export function safeStream(ownSites: string[], emit: (chunk: string) => void) {
+  let done = 0, blocked = false;
+  return (soFar: string) => {
+    let cut = soFar.length;
+    while (cut > done && !/\s/.test(soFar[cut - 1])) cut--;
+    if (blocked || cut <= done) return;
+    const safe = checkOutput(soFar.slice(done, cut), ownSites);
+    if (safe === null) { blocked = true; return; }
+    done = cut;
+    if (safe) emit(safe);
+  };
+}

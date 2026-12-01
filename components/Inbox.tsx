@@ -23,18 +23,49 @@ function beep() {
   } catch { /* مرورگر اجازهٔ صدا نداده */ }
 }
 
-/** اجرای دوره‌ای بدون هم‌پوشانی؛ در تب پنهان کندتر می‌شود */
-function usePoll(fn: () => Promise<void>, ms: number) {
+const IDLE_AFTER = 600_000;
+
+/**
+ * همگام‌سازی تطبیقی: پس از تغییر سریع (۳ ثانیه)، در سکوت کم‌کم کندتر (تا ۸ یا ۱۵ ثانیه)،
+ * در تب پنهان یا وقتی کاربر ۱۰ دقیقه کاری نکرده هر ۳۰ ثانیه. خروجی: اجرای فوری.
+ */
+function useAdaptivePoll(fn: () => Promise<boolean>, max: number) {
+  const kick = useRef(() => {});
   useEffect(() => {
-    let timer: ReturnType<typeof setTimeout>, alive = true;
+    let timer: ReturnType<typeof setTimeout>, alive = true, running = false, again = false, delay = 3000, input = Date.now();
     const loop = async () => {
-      await fn().catch(() => {});
-      if (alive) timer = setTimeout(loop, document.hidden ? 15_000 : ms);
+      clearTimeout(timer);
+      if (running) { again = true; return; }
+      running = true;
+      const changed = await fn().catch(() => false);
+      running = false;
+      if (!alive) return;
+      delay = changed ? 3000 : Math.min(delay * 1.5, max);
+      const slow = document.hidden || Date.now() - input > IDLE_AFTER;
+      timer = setTimeout(loop, again ? ((again = false), 0) : slow ? 30_000 : delay);
     };
+    const active = () => {
+      const wasIdle = Date.now() - input > IDLE_AFTER;
+      input = Date.now();
+      if (wasIdle) loop();
+    };
+    const visible = () => { if (!document.hidden) { input = Date.now(); loop(); } };
+    kick.current = () => { delay = 3000; loop(); };
+    const events = ["pointerdown", "pointermove", "keydown"] as const;
+    events.forEach((e) => addEventListener(e, active, { passive: true }));
+    document.addEventListener("visibilitychange", visible);
     loop();
-    return () => { alive = false; clearTimeout(timer); };
-  }, [fn, ms]);
+    return () => {
+      alive = false; clearTimeout(timer);
+      events.forEach((e) => removeEventListener(e, active));
+      document.removeEventListener("visibilitychange", visible);
+    };
+  }, [fn, max]);
+  return useCallback(() => kick.current(), []);
 }
+
+type ThreadData = { conversation: Item; messages: Message[] };
+type Sync = { v: string; list?: Item[]; stats?: Stats; thread: ThreadData | null };
 
 export default function Inbox({ visible, onWaiting }: { visible: boolean; onWaiting: (n: number) => void }) {
   const [list, setList] = useState<Item[]>();
@@ -44,18 +75,41 @@ export default function Inbox({ visible, onWaiting }: { visible: boolean; onWait
   const [error, setError] = useState("");
   const known = useRef<Set<string> | null>(null);
 
-  const loadList = useCallback(async () => {
+  const [thread, setThread] = useState<{ id: string; conv?: Item; messages: Message[] }>({ id: "", messages: [] });
+  const version = useRef("");
+  const cursor = useRef({ id: "", last: 0 });
+  const open = visible ? active : "";
+
+  // یک درخواست برای فهرست، آمار و گفتگوی باز
+  const sync = useCallback(async () => {
     try {
-      const d = await api<{ list: Item[]; stats: Stats }>("conversations");
-      setList(d.list); setStats(d.stats); setError("");
-      onWaiting(d.stats.waiting);
-      const waiting = d.list.filter((c) => c.status === "waiting").map((c) => c.id);
-      if (known.current && waiting.some((id) => !known.current!.has(id))) beep();
-      known.current = new Set(waiting);
-      document.title = d.stats.waiting ? `(${fa(d.stats.waiting)}) منتظر پاسخ` : "پنل مدیریت";
-    } catch (e) { setError((e as Error).message); }
-  }, [onWaiting]);
-  usePoll(loadList, 4000);
+      if (cursor.current.id !== open) cursor.current = { id: open, last: 0 };
+      const { id, last } = cursor.current;
+      const d = await api<Sync>(`conversations?v=${encodeURIComponent(version.current)}${id ? `&open=${id}&after=${last}` : ""}`);
+      setError("");
+      let changed = false;
+      if (d.thread && cursor.current.id === id) {
+        const { conversation, messages } = d.thread;
+        if (messages.length) { cursor.current.last = Math.max(cursor.current.last, ...messages.map((m) => m.id)); changed = true; }
+        setThread((old) => {
+          const kept = old.id === id ? old.messages : [];
+          return { id, conv: conversation, messages: [...kept, ...messages.filter((m) => !kept.some((k) => k.id === m.id))] };
+        });
+      }
+      version.current = d.v;
+      if (d.list && d.stats) {
+        changed = true;
+        setList(d.list); setStats(d.stats);
+        onWaiting(d.stats.waiting);
+        const waiting = d.list.filter((c) => c.status === "waiting").map((c) => c.id);
+        if (known.current && waiting.some((x) => !known.current!.has(x))) beep();
+        known.current = new Set(waiting);
+        document.title = d.stats.waiting ? `(${fa(d.stats.waiting)}) منتظر پاسخ` : "پنل مدیریت";
+      }
+      return changed;
+    } catch (e) { setError((e as Error).message); return false; }
+  }, [open, onWaiting]);
+  const refresh = useAdaptivePoll(sync, open ? 8000 : 15_000);
 
   const shown = list?.filter((c) => filter === "all" || c.status === filter);
   const current = list?.find((c) => c.id === active);
@@ -78,7 +132,7 @@ export default function Inbox({ visible, onWaiting }: { visible: boolean; onWait
           <div className="scroll">
             {shown?.length === 0 && <div className="empty">هنوز گفتگویی در این بخش نیست.</div>}
             {shown?.map((c) => (
-              <button key={c.id} className={`row ${c.id === active ? "active" : ""} ${c.status}`} onClick={() => setActive(c.id)}>
+              <button key={c.id} className={`row ${c.id === active ? "active" : ""} ${c.status}`} onClick={() => { if (c.id !== active) { setThread({ id: "", messages: [] }); cursor.current = { id: "", last: 0 }; setActive(c.id); } }}>
                 <span className="avatar">{c.status === "ai" ? "✦" : c.status === "closed" ? "✓" : "●"}</span>
                 <span className="grow">
                   <span className="line"><b>{c.contact || `بازدیدکننده ${c.id.slice(0, 5)}`}</b><small>{when(c.updated_at)}</small></span>
@@ -91,7 +145,8 @@ export default function Inbox({ visible, onWaiting }: { visible: boolean; onWait
         </section>
         <section className="glass panel thread">
           {active && visible ? (
-            <Thread key={active} id={active} info={current} onChange={loadList} onBack={() => setActive("")} />
+            <Thread key={active} id={active} info={current} conv={thread.id === active ? thread.conv : undefined}
+              messages={thread.id === active ? thread.messages : []} onChange={refresh} onBack={() => { setThread({ id: "", messages: [] }); cursor.current = { id: "", last: 0 }; setActive(""); }} />
           ) : (
             <div className="empty big"><div className="logo">✦</div>یک گفتگو را انتخاب کنید</div>
           )}
@@ -101,31 +156,19 @@ export default function Inbox({ visible, onWaiting }: { visible: boolean; onWait
   );
 }
 
-function Thread({ id, info, onChange, onBack }: { id: string; info?: Item; onChange: () => void; onBack: () => void }) {
-  const [messages, setMessages] = useState<Message[]>([]);
-  const [conv, setConv] = useState<Item>();
+function Thread({ id, info, conv, messages, onChange, onBack }: {
+  id: string; info?: Item; conv?: Item; messages: Message[]; onChange: () => void; onBack: () => void;
+}) {
   const [text, setText] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const last = useRef(0);
   const end = useRef<HTMLDivElement>(null);
 
-  const append = useCallback((incoming: Message[]) => {
-    if (!incoming.length) return;
-    last.current = Math.max(last.current, ...incoming.map((m) => m.id));
-    setMessages((old) => [...old, ...incoming.filter((m) => !old.some((o) => o.id === m.id))]);
-  }, []);
-  const load = useCallback(async () => {
-    const d = await api<{ conversation: Item; messages: Message[] }>(`conversations/${id}?after=${last.current}`);
-    setConv(d.conversation);
-    append(d.messages);
-  }, [id, append]);
-  usePoll(load, 2500);
   useEffect(() => { end.current?.scrollIntoView({ block: "nearest" }); }, [messages.length]);
 
   const act = async (fn: () => Promise<unknown>) => {
     setError("");
-    try { await fn(); await load(); onChange(); } catch (e) { setError((e as Error).message); }
+    try { await fn(); onChange(); } catch (e) { setError((e as Error).message); }
   };
   async function send() {
     const value = text.trim();

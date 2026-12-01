@@ -15,6 +15,8 @@ export type Product = {
 };
 
 // اعداد زمان از نوع DOUBLE PRECISION و شناسه‌ها SERIAL هستند تا در JS عدد بمانند
+/** با هر تغییر در ساختار جدول‌ها این عدد را زیاد کنید */
+const SCHEMA_VERSION = "2";
 const SCHEMA = `
 SELECT pg_advisory_xact_lock(727274);
 CREATE TABLE IF NOT EXISTS conversations (
@@ -42,6 +44,7 @@ CREATE TABLE IF NOT EXISTS crawl_pages (
   url TEXT PRIMARY KEY, status TEXT NOT NULL DEFAULT 'pending', note TEXT NOT NULL DEFAULT '',
   fetched_at DOUBLE PRECISION NOT NULL DEFAULT 0
 );
+ALTER TABLE crawl_pages ADD COLUMN IF NOT EXISTS lastmod TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS crawl_queue ON crawl_pages(status, fetched_at);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS usage (day TEXT NOT NULL, kind TEXT NOT NULL, count INTEGER NOT NULL, PRIMARY KEY (day, kind));
@@ -60,16 +63,24 @@ function pool(): Pool {
   if (g.__pool) return g.__pool;
   const connectionString = process.env.DATABASE_URL || process.env.POSTGRES_URL;
   if (!connectionString) throw new Error("DATABASE_URL تنظیم نشده است");
-  g.__pool = new Pool({ connectionString, max: 3, idleTimeoutMillis: 10_000, connectionTimeoutMillis: 8_000 });
+  g.__pool = new Pool({ connectionString, max: 3, idleTimeoutMillis: 30_000, connectionTimeoutMillis: 8_000 });
   g.__pool.on("error", (e) => console.error("[pg]", e.message));
   return g.__pool;
 }
 
+async function migrate() {
+  // در شروع سرد فقط یک پرس‌وجوی کوچک؛ DDL تنها هنگام تغییر نسخه اجرا می‌شود
+  const current = await pool().query("SELECT value FROM settings WHERE key='_schema'")
+    .then((r) => r.rows[0]?.value as string | undefined, () => undefined);
+  if (current === SCHEMA_VERSION) return;
+  await pool().query(SCHEMA);
+  await pool().query(TRGM).catch(() => {});
+  await pool().query(
+    "INSERT INTO settings(key,value) VALUES('_schema',$1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [SCHEMA_VERSION]);
+}
+
 function ready() {
-  return (g.__ready ??= (async () => {
-    await pool().query(SCHEMA);
-    await pool().query(TRGM).catch(() => {});
-  })().catch((e) => { g.__ready = undefined; throw e; }));
+  return (g.__ready ??= migrate().catch((e) => { g.__ready = undefined; throw e; }));
 }
 
 export type Param = string | number | boolean | null;
@@ -80,7 +91,7 @@ export async function q<T = Record<string, unknown>>(sql: string, params: Param[
 }
 export const one = async <T>(sql: string, params: Param[] = []) => (await q<T>(sql, params))[0] as T | undefined;
 
-const today = () => new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Tehran" });
+export const today = () => new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Tehran" });
 export const usageToday = async (kind: string) =>
   (await one<{ count: number }>("SELECT count FROM usage WHERE day=$1 AND kind=$2", [today(), kind]))?.count ?? 0;
 export const bump = (kind: string) =>

@@ -1,11 +1,12 @@
-import { one, q, usageToday, type Conversation, type Faq, type Knowledge, type Product } from "./db";
-import { agentsOnline, markOnline, saveSettings, settings } from "./settings";
+import { one, q, today, type Conversation, type Faq, type Knowledge, type Product } from "./db";
+import { isOnline, markOnline, saveSettings, settings } from "./settings";
 import { sse } from "./sse";
 import { COOKIE, configured, cookieValue, createSession, randomId, safeEqual, sha, validSession } from "./auth";
 import { allow, allowLocal, clientIp } from "./ratelimit";
-import { addMessage, conversation, handoff, lock, messagesAfter, publicConversation, respond, setStatus } from "./chat";
+import { addMessage, conversation, handoff, lock, messagesAfter, pollState, publicConversation, respond, setStatus } from "./chat";
 import { cronSync, discover, processBatch, syncStatus } from "./crawler";
 import { normalize } from "./text";
+import { clearFaqCache } from "./search";
 import { aiConfig, aiError, checkBase, listModels, saveAiConfig } from "./aiconfig";
 import { streamReply } from "./ai";
 import { SEARCH_HOST, searchError, searchKey, webSearch } from "./websearch";
@@ -45,8 +46,9 @@ async function cors(req: Request): Promise<Record<string, string> | null> {
   };
 }
 
-async function visitor(req: Request, id: string): Promise<Conversation | null> {
-  const token = req.headers.get("authorization")?.replace(/^Bearer /, "") ?? "";
+const bearer = (req: Request, body: Body) => str(body.token, 80) || (req.headers.get("authorization")?.replace(/^Bearer /, "") ?? "");
+
+async function visitor(token: string, id: string): Promise<Conversation | null> {
   if (!id || !token) return null;
   const c = await conversation(id);
   return c && safeEqual(sha(token), c.token_hash) ? c : null;
@@ -61,12 +63,17 @@ async function chatApi(req: Request, action: string, url: URL): Promise<Response
 
   if (action === "config" && req.method === "GET") {
     const s = await settings();
+    // پاسخ عمومی است و در CDN ورسل کش می‌شود؛ بیشتر بازدیدها به تابع سرور نمی‌رسند
     const faqs = await q<{ question: string }>("SELECT question FROM faqs WHERE active ORDER BY sort, id LIMIT 6");
     return json({
       botName: s.botName, welcome: s.welcome, theme: s.theme, position: s.position,
       suggestions: s.suggestions.split("\n").map((x) => x.trim()).filter(Boolean).slice(0, 5),
-      faqs: faqs.map((f) => f.question), online: await agentsOnline(),
-    }, 200, { ...h, "Cache-Control": "private, max-age=30" });
+      faqs: faqs.map((f) => f.question),
+    }, 200, {
+      ...h, Vary: "Origin",
+      "Cache-Control": "public, max-age=60",
+      "Vercel-CDN-Cache-Control": "max-age=300, stale-while-revalidate=600",
+    });
   }
 
   if (action === "session" && req.method === "POST") {
@@ -79,23 +86,32 @@ async function chatApi(req: Request, action: string, url: URL): Promise<Response
   }
 
   const body = req.method === "POST" ? await readBody(req) : {};
-  const c = await visitor(req, str(body.id, 40) || url.searchParams.get("id") || "");
-  if (!c) return json({ error: "گفتگو پیدا نشد" }, 401, h);
+  const id = str(body.id, 40) || url.searchParams.get("id") || "";
+  const token = bearer(req, body);
+  const denied = () => json({ error: "گفتگو پیدا نشد" }, 401, h);
 
-  if (action === "poll" && req.method === "GET") {
-    if (!allowLocal(`poll:${c.id}`, 60)) return json({ error: TOO_MANY }, 429, h);
-    const messages = await messagesAfter(c.id, Math.floor(Number(url.searchParams.get("after"))) || 0);
-    const live = c.status === "waiting" || c.status === "human";
-    return json({ messages, status: c.status, online: live ? await agentsOnline() : true }, 200, h);
+  // پرتکرارترین درخواست: احراز هویت، پیام‌ها و حضور پشتیبان با یک پرس‌وجو
+  if (action === "poll") {
+    if (!id || !token) return denied();
+    if (!allowLocal(`poll:${id}`, 60)) return json({ error: TOO_MANY }, 429, h);
+    const after = Math.floor(Number(body.after ?? url.searchParams.get("after"))) || 0;
+    const r = await pollState(id, after);
+    if (!r || !safeEqual(sha(token), r.token_hash)) return denied();
+    const live = r.status === "waiting" || r.status === "human";
+    return json({ messages: r.messages, status: r.status, online: live ? isOnline(r.seen) : true }, 200, h);
   }
+  const c = await visitor(token, id);
+  if (!c) return denied();
 
   if (req.method !== "POST") return json({ error: "نامعتبر" }, 405, h);
 
   if (action === "message") {
     const text = str(body.text, 1000);
     if (!text) return json({ error: "پیام خالی است" }, 400, h);
-    if (!(await allow(`day:${ip}`, 300, 86_400))) return json({ error: "سقف پیام امروز پر شده است" }, 429, h);
-    if (!(await allow(`msg:${c.id}`, 15)) || !(await allow(`msgip:${ip}`, 40)))
+    const [today, perChat, perIp] = await Promise.all([
+      allow(`day:${ip}`, 300, 86_400), allow(`msg:${c.id}`, 15), allow(`msgip:${ip}`, 40)]);
+    if (!today) return json({ error: "سقف پیام امروز پر شده است" }, 429, h);
+    if (!perChat || !perIp)
       return json({ error: "خیلی سریع پیام می‌دهید؛ کمی صبر کنید" }, 429, h);
     if (!(await lock(c.id))) return json({ error: "پاسخ قبلی هنوز در حال آماده‌شدن است" }, 409, h);
     return sse((send) => respond(c.id, text, send), h);
@@ -122,6 +138,13 @@ async function chatApi(req: Request, action: string, url: URL): Promise<Response
 }
 
 /* ───────── API پنل مدیریت ───────── */
+
+async function readThread(id: string, after: number) {
+  const c = await conversation(id);
+  if (!c) return null;
+  if (c.unread) await q("UPDATE conversations SET unread=0 WHERE id=$1", [id]);
+  return { conversation: publicConversation({ ...c, unread: 0 }), messages: await messagesAfter(id, Math.floor(after) || 0) };
+}
 
 /** کلید هرگز به مرورگر برنمی‌گردد؛ فقط چند نویسهٔ آخر آن */
 async function aiStatus() {
@@ -163,22 +186,30 @@ async function adminApi(req: Request, parts: string[], url: URL): Promise<Respon
   if (res === "conversations") {
     if (!id) {
       await markOnline();
+      const openId = str(url.searchParams.get("open"), 40);
+      const thread = openId ? await readThread(openId, Number(url.searchParams.get("after"))) : null;
+      // اگر چیزی تغییر نکرده، فهرست و آمار دوباره خوانده و فرستاده نمی‌شوند
+      const v = (await one<{ v: string }>(
+        "SELECT concat(count(*), ':', max(updated_at), ':', sum(unread)) AS v FROM conversations"))!.v;
+      if (v === url.searchParams.get("v")) return json({ v, thread });
       const list = await q<Conversation & { last: string }>(
         `SELECT c.*, m.last FROM conversations c
          JOIN LATERAL (SELECT left(text,90) AS last FROM messages WHERE conversation_id=c.id ORDER BY id DESC LIMIT 1) m ON TRUE
          ORDER BY (c.status='waiting') DESC, c.updated_at DESC LIMIT 100`);
+      const used = Object.fromEntries((await q<{ kind: string; count: number }>(
+        "SELECT kind, count FROM usage WHERE day=$1", [today()])).map((r) => [r.kind, r.count]));
       const stats = {
         waiting: list.filter((c) => c.status === "waiting").length,
-        ai: await usageToday("ai"), search: await usageToday("search"), blocked: await usageToday("blocked"), direct: await usageToday("direct"), handoff: await usageToday("handoff"),
+        ai: used.ai ?? 0, direct: used.direct ?? 0, handoff: used.handoff ?? 0, search: used.search ?? 0, blocked: used.blocked ?? 0,
       };
-      return json({ list: list.map(publicConversation), stats });
+      return json({ v, thread, list: list.map(publicConversation), stats });
+    }
+    if (!sub && method === "GET") {
+      const thread = await readThread(id, Number(url.searchParams.get("after")));
+      return thread ? json(thread) : json({ error: "پیدا نشد" }, 404);
     }
     const c = await conversation(id);
     if (!c) return json({ error: "پیدا نشد" }, 404);
-    if (!sub && method === "GET") {
-      if (c.unread) await q("UPDATE conversations SET unread=0 WHERE id=$1", [id]);
-      return json({ conversation: publicConversation(c), messages: await messagesAfter(id, Math.floor(Number(url.searchParams.get("after"))) || 0) });
-    }
     if (!sub && method === "DELETE") { await q("DELETE FROM conversations WHERE id=$1", [id]); return json({ ok: true }); }
     const body = await readBody(req);
     if (sub === "reply" && method === "POST") {
@@ -198,7 +229,7 @@ async function adminApi(req: Request, parts: string[], url: URL): Promise<Respon
 
   if (res === "faqs") {
     if (method === "GET") return json({ list: await q<Faq>("SELECT id,question,answer,sort,active FROM faqs ORDER BY sort, id") });
-    if (method === "DELETE" && id) { await q("DELETE FROM faqs WHERE id=$1", [Number(id) || 0]); return json({ ok: true }); }
+    if (method === "DELETE" && id) { await q("DELETE FROM faqs WHERE id=$1", [Number(id) || 0]); clearFaqCache(); return json({ ok: true }); }
     if (method === "POST") {
       const b = await readBody(req);
       const question = str(b.question, 300), answer = str(b.answer, 4000);
@@ -206,6 +237,7 @@ async function adminApi(req: Request, parts: string[], url: URL): Promise<Respon
       const p = [question, answer, normalize(`${question} ${answer}`), Math.floor(Number(b.sort)) || 0, b.active !== false];
       if (id) await q("UPDATE faqs SET question=$1,answer=$2,search=$3,sort=$4,active=$5 WHERE id=$6", [...p, Number(id) || 0]);
       else await q("INSERT INTO faqs(question,answer,search,sort,active) VALUES($1,$2,$3,$4,$5)", p);
+      clearFaqCache();
       return json({ ok: true });
     }
   }
@@ -236,7 +268,7 @@ async function adminApi(req: Request, parts: string[], url: URL): Promise<Respon
   }
   if (res === "sync" && method === "POST") {
     try {
-      if (id === "discover") return json({ ...(await discover()), sync: await syncStatus() });
+      if (id === "discover") return json({ ...(await discover(true)), sync: await syncStatus() });
       if (id === "batch") return json({ processed: await processBatch(), sync: await syncStatus() });
     } catch (e) {
       return json({ error: (e as Error).message }, 400);
@@ -321,6 +353,7 @@ export async function handle(req: Request): Promise<Response> {
       if (secret.length < 16 || !safeEqual(req.headers.get("authorization") ?? "", `Bearer ${secret}`))
         return json({ error: "غیرمجاز" }, 401);
       await q("DELETE FROM ratelimits WHERE reset < $1", [Date.now()]);
+      await q("DELETE FROM usage WHERE day < $1", [new Date(Date.now() - 90 * 86_400_000).toISOString().slice(0, 10)]);
       return json(await cronSync());
     }
     return json({ error: "پیدا نشد" }, 404);
