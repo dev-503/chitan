@@ -4,7 +4,7 @@ import { faqAnswer, retrieve } from "./search";
 import { wantsHuman } from "./text";
 import { streamReply, type AiResult } from "./ai";
 import { searchKey, scrubQuery, webSearch } from "./websearch";
-import { checkOutput, isAttack } from "./guard";
+import { checkOutput, isAttack, safeStream } from "./guard";
 import { allow } from "./ratelimit";
 import { aiConfig, aiError } from "./aiconfig";
 
@@ -15,6 +15,14 @@ export const publicConversation = <T extends Conversation>(c: T) => {
 };
 export const messagesAfter = (id: string, after = 0) =>
   q<Message>("SELECT * FROM messages WHERE conversation_id=$1 AND id>$2 ORDER BY id LIMIT 500", [id, after]);
+
+/** وضعیت گفتگو، پیام‌های تازه و آخرین حضور پشتیبان در یک رفت‌وبرگشت به دیتابیس */
+export const pollState = (id: string, after: number) =>
+  one<{ token_hash: string; status: Status; seen: string | null; messages: Message[] }>(
+    `SELECT c.token_hash, c.status, (SELECT value FROM settings WHERE key='_seen') AS seen,
+       (SELECT coalesce(json_agg(m ORDER BY m.id), '[]'::json) FROM
+         (SELECT * FROM messages WHERE conversation_id=c.id AND id>$2 ORDER BY id LIMIT 100) m) AS messages
+     FROM conversations c WHERE c.id=$1`, [id, after]);
 
 export async function addMessage(id: string, role: Role, text: string): Promise<Message> {
   const now = Date.now();
@@ -84,11 +92,8 @@ export async function respond(id: string, text: string, emit: (event: string, da
       const canSearch = !!key && (await usageToday("search")) < s.webDailyLimit;
 
       // فقط کلمه‌های کامل و بررسی‌شده به کاربر استریم می‌شوند
-      let sent = "";
-      const onText = (soFar: string) => {
-        const safe = checkOutput(soFar.slice(0, soFar.search(/\S*$/)), ownSites);
-        if (safe && safe.length > sent.length && safe.startsWith(sent)) { emit("delta", { t: safe.slice(sent.length) }); sent = safe; }
-      };
+      let streamed = false;
+      const onText = safeStream(ownSites, (t) => { streamed = true; emit("delta", { t }); });
 
       let result: AiResult = await streamReply(s, ai, { context, canSearch }, history, onText, deadline);
       let searched = false;
@@ -100,7 +105,9 @@ export async function respond(id: string, text: string, emit: (event: string, da
           const web = await webSearch(term, key).catch((e) => { console.error("[search]", e.message); return ""; });
           if (web) {
             searched = true;
-            result = await streamReply(s, ai, { context, web }, history, onText, deadline);
+            // اگر پیش از جستجو متنی نمایش داده شده، پاسخ دوم فقط یک‌جا در پایان می‌آید
+            const next = streamed ? () => {} : safeStream(ownSites, (t) => emit("delta", { t }));
+            result = await streamReply(s, ai, { context, web }, history, next, deadline);
           }
         }
       }

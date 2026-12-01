@@ -87,7 +87,7 @@ export default function Products() {
         {data?.list.map((p) => (
           <div key={p.url} className="item">
           <a className="product" href={/^https?:/.test(p.url) ? p.url : undefined} target="_blank" rel="noopener noreferrer">
-            <span className="grow"><b>{p.name}</b><small>{p.brand ? `${p.brand} · ` : ""}به‌روزرسانی {when(p.updated_at)}</small></span>
+            <span className="grow"><b>{p.name}</b><small>{p.brand ? `${p.brand} · ` : ""}آخرین تغییر {when(p.updated_at)}</small></span>
             <span>{p.price ? `${Number(p.price).toLocaleString("fa-IR")} ${({ IRR: "ریال", IRT: "تومان" } as Record<string, string>)[p.currency] ?? p.currency}` : "—"}</span>
             <span className={`tag ${p.availability === "in" ? "human" : ""}`}>{p.availability === "in" ? "موجود" : p.availability === "out" ? "ناموجود" : "نامشخص"}</span>
           </a>

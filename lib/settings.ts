@@ -30,7 +30,7 @@ const g = globalThis as unknown as { __settings?: { at: number; v: Settings } };
 
 /** کش کوتاه‌مدت در هر نمونهٔ سرور تا فشار روی دیتابیس کم شود */
 export async function settings(fresh = false): Promise<Settings> {
-  if (!fresh && g.__settings && Date.now() - g.__settings.at < 15_000) return g.__settings.v;
+  if (!fresh && g.__settings && Date.now() - g.__settings.at < 30_000) return g.__settings.v;
   const out: Record<string, unknown> = { ...DEFAULTS };
   for (const row of await q<{ key: string; value: string }>("SELECT key,value FROM settings"))
     if (row.key in DEFAULTS) out[row.key] = JSON.parse(row.value);
@@ -56,6 +56,12 @@ export async function saveSettings(input: Record<string, unknown>) {
 }
 
 /* حضور پشتیبان: پنل مدیریت هنگام همگام‌سازی این زمان را تازه می‌کند */
-export const markOnline = () => put("_seen", String(Date.now()));
+export const markOnline = () => {
+  const now = Date.now();
+  // حداکثر هر ۲۰ ثانیه یک بار در دیتابیس نوشته می‌شود
+  return q(`INSERT INTO settings(key,value) VALUES('_seen',$1)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE settings.value::double precision < $2`, [String(now), now - 20_000]);
+};
+export const isOnline = (seen: string | null | undefined) => Date.now() - Number(seen ?? 0) < 90_000;
 export const agentsOnline = async () =>
-  Date.now() - Number((await one<{ value: string }>("SELECT value FROM settings WHERE key='_seen'"))?.value ?? 0) < 45_000;
+  isOnline((await one<{ value: string }>("SELECT value FROM settings WHERE key='_seen'"))?.value);

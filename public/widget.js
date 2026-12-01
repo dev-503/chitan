@@ -151,12 +151,17 @@ textarea{resize:none;height:40px;max-height:112px}
   };
 
   async function init() {
-    let cfg;
-    try {
+    // تنظیمات ۵ دقیقه در مرورگر می‌ماند تا هر بازدید صفحه درخواستی به سرور نفرستد
+    let cfg, cached;
+    try { cached = JSON.parse(localStorage.getItem(KEY + ":cfg")); } catch {}
+    if (cached && Date.now() - cached.at < 300000) cfg = cached.cfg;
+    else try {
       const r = await fetch(BASE + "/api/chat/config");
       if (!r.ok) return;
       cfg = await r.json();
-    } catch { return; }
+      try { localStorage.setItem(KEY + ":cfg", JSON.stringify({ at: Date.now(), cfg })); } catch {}
+    } catch { cfg = cached?.cfg; }
+    if (!cfg) return;
 
     const host = el("div");
     const shadow = host.attachShadow({ mode: "open" });
@@ -182,7 +187,7 @@ textarea{resize:none;height:40px;max-height:112px}
     const $ = (s) => root.querySelector(s);
     const list = $(".list"), chips = $(".chips"), input = $("textarea"), send = $(".send"), error = $(".error"), fab = $(".fab");
     const contact = $(".contact");
-    let session = store.get(), status = session?.status || "ai", online = cfg.online;
+    let session = store.get(), status = session?.status || "ai", online = true, lastActive = Date.now();
     let last = 0, seen = new Set(), open = false, sending = false, pollTimer, delay = 3000, loaded = false, fontLoaded = false, contactSaved = false;
 
     // انیمیشن اتصال: متن مرحله‌ای و شمارندهٔ زمان (فقط هنگام انتظار اجرا می‌شود)
@@ -285,12 +290,14 @@ textarea{resize:none;height:40px;max-height:112px}
       catch (e) { setError(e.message); }
     };
 
+    // بدون هدر سفارشی و با نوع متنی؛ مرورگر درخواست اضافهٔ CORS (preflight) نمی‌فرستد
+    const post = (action, body) => fetch(`${BASE}/api/chat/${action}`, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain;charset=UTF-8" },
+      body: JSON.stringify({ id: session?.id, token: session?.token, ...body }),
+    });
     async function api(action, body) {
-      const r = await fetch(`${BASE}/api/chat/${action}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", ...(session ? { Authorization: "Bearer " + session.token } : {}) },
-        body: JSON.stringify({ id: session?.id, ...body }),
-      });
+      const r = await post(action, body);
       if (r.status === 401) { session = null; store.set(null); status = "ai"; reset(); throw new Error("گفتگوی قبلی منقضی شده؛ دوباره بفرستید"); }
       if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || "ارسال ناموفق بود");
       return r;
@@ -306,32 +313,45 @@ textarea{resize:none;height:40px;max-height:112px}
       paintState();
     };
 
-    // دریافت پیام‌های پشتیبان: فقط وقتی لازم است و با فاصلهٔ تطبیقی
-    const needsPoll = () => session && !document.hidden && (open || status === "waiting" || status === "human");
+    // دریافت پیام‌های پشتیبان: فقط وقتی لازم است و هرچه گفتگو ساکت‌تر، با فاصلهٔ بیشتر
+    const live = () => status === "waiting" || status === "human";
+    const quiet = () => Date.now() - lastActive;
+    const needsPoll = () => session && !document.hidden && (live() || (open && quiet() < 300000));
+    function pace() {
+      if (!live()) return Math.min(Math.max(delay * 1.6, 10000), 60000);
+      const max = quiet() > 900000 ? 60000 : quiet() > 180000 ? 20000 : 10000;
+      return Math.max(Math.min(delay * 1.3, max), open ? 0 : 15000);
+    }
     function schedule(ms) {
       clearTimeout(pollTimer);
       if (needsPoll()) pollTimer = setTimeout(poll, ms ?? delay);
     }
+    /** فعالیت کاربر فاصلهٔ بررسی را دوباره کوتاه می‌کند */
+    function wake() {
+      const slow = delay > 10000 || quiet() > 300000;
+      lastActive = Date.now();
+      if (slow && !sending) { delay = 3000; schedule(); }
+    }
     async function poll() {
       if (sending) return schedule();
       try {
-        const r = await fetch(`${BASE}/api/chat/poll?id=${encodeURIComponent(session.id)}&after=${last}`, { headers: { Authorization: "Bearer " + session.token } });
+        const r = await post("poll", { after: last });
         if (r.status === 401) { session = null; store.set(null); status = "ai"; return reset(); }
         if (!r.ok) throw 0;
         const d = await r.json();
         if (sending) return schedule();
         d.messages.forEach(add);
         setStatus(d);
-        const live = status === "human" || status === "waiting";
-        delay = d.messages.length ? 2500 : Math.min(delay * 1.25, live ? 8000 : 30000);
-      } catch { delay = Math.min(delay * 2, 30000); }
+        if (d.messages.length) { lastActive = Date.now(); delay = 3000; }
+        else delay = pace();
+      } catch { delay = Math.min(delay * 2, 60000); }
       schedule();
     }
 
     async function submit(text) {
       text = text.trim();
       if (!text || sending) return;
-      sending = true; send.disabled = true; setError();
+      sending = true; send.disabled = true; setError(); lastActive = Date.now();
       input.value = ""; input.style.height = "";
       list.querySelector(".faq")?.remove();
       const temp = bubble("user", text);
@@ -386,6 +406,7 @@ textarea{resize:none;height:40px;max-height:112px}
 
     function toggle(next) {
       open = next;
+      lastActive = Date.now();
       root.classList.toggle("open", open);
       fab.setAttribute("aria-expanded", open);
       fab.innerHTML = svg(open ? "close" : "chat") + '<span class="badge"></span>';
@@ -420,10 +441,12 @@ textarea{resize:none;height:40px;max-height:112px}
     };
     $(".composer").onsubmit = (e) => { e.preventDefault(); submit(input.value); };
     input.oninput = () => {
+      wake();
       send.disabled = sending || !input.value.trim();
       input.style.height = ""; input.style.height = Math.min(input.scrollHeight, 112) + "px";
     };
     input.onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(input.value); } };
+    list.addEventListener("pointerdown", wake);
     document.addEventListener("visibilitychange", () => { if (!document.hidden) { delay = 2500; schedule(300); } else clearTimeout(pollTimer); });
 
     reset();

@@ -58,7 +58,13 @@ export const decode = (s: string) =>
 
 export function parseSitemap(xml: string) {
   const locs = [...xml.matchAll(/<loc>\s*(?:<!\[CDATA\[)?\s*([\s\S]*?)\s*(?:\]\]>)?\s*<\/loc>/gi)].map((m) => decode(m[1]));
-  return { index: /<sitemapindex[\s>]/i.test(xml), locs };
+  const mods = new Map<string, string>();
+  for (const [block] of /<lastmod/i.test(xml) ? xml.matchAll(/<url[\s>][\s\S]*?<\/url>/gi) : []) {
+    const loc = /<loc>\s*(?:<!\[CDATA\[)?\s*([\s\S]*?)\s*(?:\]\]>)?\s*<\/loc>/i.exec(block)?.[1];
+    const mod = /<lastmod>\s*([^<]{4,40}?)\s*<\/lastmod>/i.exec(block)?.[1];
+    if (loc && mod) mods.set(decode(loc), mod);
+  }
+  return { index: /<sitemapindex[\s>]/i.test(xml), locs, mods };
 }
 
 const clean = (v: unknown, max: number) =>
@@ -76,10 +82,13 @@ function findProduct(v: unknown, depth = 0): Node | null {
   return null;
 }
 
+const attrPattern = (n: string) => new RegExp(`\\s${n}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, "i");
+const META = { property: attrPattern("property"), name: attrPattern("name"), content: attrPattern("content") };
+
 function meta(html: string) {
   const out: Record<string, string> = {};
   for (const [tag] of html.matchAll(/<meta\s[^>]*>/gi)) {
-    const attr = (n: string) => new RegExp(`\\s${n}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, "i").exec(tag)?.slice(1).find((x) => x != null);
+    const attr = (n: keyof typeof META) => { const m = META[n].exec(tag); return m ? m[1] ?? m[2] : undefined; };
     const key = attr("property") || attr("name"), val = attr("content");
     if (key && val) out[key.toLowerCase()] ??= decode(val);
   }
@@ -106,6 +115,8 @@ export function elementHtml(html: string, selector: string): string {
   const m = /^(?:#([\w-]+)|\.([\w-]+)|\[([\w-]+)=["']?([\w-]+)["']?\])$/.exec(selector.trim());
   if (!m) return "";
   const [, id, cls, attr, value] = m;
+  // اگر نام اصلاً در صفحه نیست، پیمایش همهٔ تگ‌ها لازم نیست
+  if (!html.includes(id ?? cls ?? value)) return "";
   const test = id ? new RegExp(`\\sid\\s*=\\s*["']${id}["']`, "i")
     : cls ? new RegExp(`\\sclass\\s*=\\s*["'](?:[^"']*\\s)?${cls}(?:\\s[^"']*)?["']`, "i")
     : new RegExp(`\\s${attr}\\s*=\\s*["']${value}["']`, "i");
@@ -178,12 +189,15 @@ export function extractProduct(html: string, selector = "") {
 
 const host = (u: string) => new URL(u).hostname.replace(/^www\./, "");
 
-export async function discover() {
+const DAY = 86_400_000;
+
+/** force: همه دوباره خوانده شوند؛ وگرنه فقط صفحه‌های تازه، تغییرکرده، ناموفق یا قدیمی */
+export async function discover(force = false) {
   const s = await settings(true);
   if (!s.sitemapUrl) throw new Error("نشانی سایت‌مپ را وارد کنید");
   const site = host(s.sitemapUrl);
   const patterns = s.productPattern.split(/[,\n]/).map((x) => x.trim()).filter(Boolean);
-  const queue = [s.sitemapUrl], seen = new Set<string>(), pages = new Set<string>();
+  const queue = [s.sitemapUrl], seen = new Set<string>(), pages = new Map<string, string>();
   const deadline = Date.now() + 40_000;
   let complete = true;
   while (queue.length) {
@@ -194,7 +208,7 @@ export async function discover() {
     try {
       const res = await safeFetch(url);
       if (res.status !== 200) throw new Error(`HTTP ${res.status}`);
-      const { index, locs } = parseSitemap(res.text);
+      const { index, locs, mods } = parseSitemap(res.text);
       for (const loc of locs) {
         let u: URL;
         try { u = new URL(loc); } catch { continue; }
@@ -203,7 +217,7 @@ export async function discover() {
         else {
           let readable = u.href;
           try { readable = decodeURI(u.href); } catch { /* کدگذاری ناقص */ }
-          if (pages.size < MAX_URLS && (!patterns.length || patterns.some((p) => readable.includes(p) || u.href.includes(p)))) pages.add(u.href);
+          if (pages.size < MAX_URLS && (!patterns.length || patterns.some((p) => readable.includes(p) || u.href.includes(p)))) pages.set(u.href, mods.get(loc) ?? "");
           else if (pages.size >= MAX_URLS) complete = false;
         }
       }
@@ -213,18 +227,26 @@ export async function discover() {
     }
   }
   if (!pages.size) throw new Error("هیچ صفحه‌ای مطابق الگو در سایت‌مپ پیدا نشد");
-  const list = [...pages];
-  for (let i = 0; i < list.length; i += 500) {
-    const part = list.slice(i, i + 500);
-    await q(`INSERT INTO crawl_pages(url) VALUES ${part.map((_, j) => `($${j + 1})`).join(",")}
-             ON CONFLICT(url) DO UPDATE SET status='pending', note=''`, part);
+  const list = [...pages], now = Date.now();
+  for (let i = 0; i < list.length; i += 400) {
+    const part = list.slice(i, i + 400), n = part.length * 2;
+    await q(
+      `INSERT INTO crawl_pages(url,lastmod) VALUES ${part.map((_, j) => `($${j * 2 + 1},$${j * 2 + 2})`).join(",")}
+       ON CONFLICT(url) DO UPDATE SET lastmod=excluded.lastmod, status = CASE WHEN
+           $${n + 1}::boolean OR crawl_pages.status='error'
+           OR (excluded.lastmod<>'' AND excluded.lastmod<>crawl_pages.lastmod)
+           OR crawl_pages.fetched_at < CASE WHEN crawl_pages.status='skip' THEN $${n + 2}::double precision
+                WHEN excluded.lastmod<>'' THEN $${n + 3}::double precision ELSE $${n + 4}::double precision END
+         THEN 'pending' ELSE crawl_pages.status END`,
+      [...part.flat(), force, now - 7 * DAY, now - 3 * DAY, now - 20 * 3_600_000]);
   }
   // حذف صفحه‌هایی که دیگر در سایت‌مپ نیستند؛ فقط وقتی فهرست کامل خوانده شده
   if (complete) {
     const old = (await q<{ url: string }>("SELECT url FROM crawl_pages")).filter((r) => !pages.has(r.url));
-    for (const r of old) {
-      await q("DELETE FROM crawl_pages WHERE url=$1", [r.url]);
-      await q("DELETE FROM products WHERE url=$1", [r.url]);
+    for (let i = 0; i < old.length; i += 400) {
+      const urls = old.slice(i, i + 400).map((r) => r.url), marks = urls.map((_, j) => `$${j + 1}`).join(",");
+      await q(`DELETE FROM crawl_pages WHERE url IN (${marks})`, urls);
+      await q(`DELETE FROM products WHERE url IN (${marks})`, urls);
     }
   }
   return { found: pages.size, complete };
@@ -248,7 +270,9 @@ async function processPage(url: string) {
        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
        ON CONFLICT(url) DO UPDATE SET name=excluded.name, description=excluded.description, price=excluded.price,
          currency=excluded.currency, availability=excluded.availability, sku=excluded.sku, brand=excluded.brand,
-         search=excluded.search, updated_at=excluded.updated_at`,
+         search=excluded.search, updated_at=excluded.updated_at
+       WHERE (products.name, products.description, products.price, products.currency, products.availability, products.sku, products.brand)
+         IS DISTINCT FROM (excluded.name, excluded.description, excluded.price, excluded.currency, excluded.availability, excluded.sku, excluded.brand)`,
       [url, p.name, p.description, p.price, p.currency, p.availability, p.sku, p.brand, search, Date.now()]);
     await mark("ok");
   } catch (e) {
@@ -278,6 +302,6 @@ export async function cronSync() {
   const deadline = Date.now() + 40_000;
   if (!(await settings(true)).sitemapUrl) return { skipped: true };
   if (!(await syncStatus()).pending) await discover();
-  while (Date.now() < deadline && (await processBatch(3))) { /* تا پایان زمان */ }
+  while (Date.now() < deadline && (await processBatch(6))) { /* تا پایان زمان */ }
   return syncStatus();
 }
