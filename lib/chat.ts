@@ -121,7 +121,6 @@ export async function respond(id: string, text: string, emit: (event: string, da
           (result.action === "search" || ((result.action === "handoff" || result.action === "empty") && !isStoreOnly(text)))) {
         if (await lookup(result.action === "search" ? result.query : topic)) result = await ask();
       }
-      const searched = found2.web !== undefined;
       // اگر در این فاصله پشتیبان وارد شد، پاسخ AI دور ریخته می‌شود
       if ((await status()) !== "ai") return emit("reset", {});
       const output = result.text ? checkOutput(result.text, ownSites) : "";
@@ -130,7 +129,7 @@ export async function respond(id: string, text: string, emit: (event: string, da
         emit("reset", {});
         return await reply(s.refusalMessage);
       }
-      if (output) await reply(searched ? `${output}\n\nℹ️ توضیح فنی بر اساس جستجوی وب است.` : output);
+      if (output) await reply(output);
       else emit("reset", {});
       // درخواست جستجوی اجرا نشده یا تکراری هم به کارشناس می‌رسد
       if (result.action) await toHuman(result.action === "empty" ? "پاسخی از مدل دریافت نشد" : "هوش مصنوعی پاسخ را نمی‌دانست");
