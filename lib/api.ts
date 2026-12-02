@@ -2,7 +2,7 @@ import { one, q, today, type Conversation, type Faq, type Knowledge, type Produc
 import { isOnline, markOnline, saveSettings, settings } from "./settings";
 import { sse } from "./sse";
 import { COOKIE, configured, cookieValue, createSession, randomId, safeEqual, sha, validSession } from "./auth";
-import { allow, allowLocal, clientIp } from "./ratelimit";
+import { allow, allowLocal, allowMany, clientIp } from "./ratelimit";
 import { addMessage, conversation, handoff, lock, messagesAfter, pollState, publicConversation, respond, setStatus } from "./chat";
 import { cronSync, discover, processBatch, savePage, syncStatus } from "./crawler";
 import { normalize } from "./text";
@@ -132,13 +132,12 @@ async function chatApi(req: Request, action: string, url: URL): Promise<Response
   if (action === "message") {
     const text = str(body.text, 1000);
     if (!text) return json({ error: "پیام خالی است" }, 400, h);
-    const [today, perChat, perIp] = await Promise.all([
-      allow(`day:${ip}`, 300, 86_400), allow(`msg:${c.id}`, 15), allow(`msgip:${ip}`, 40)]);
+    const [today, perChat, perIp] = await allowMany([[`day:${ip}`, 300, 86_400], [`msg:${c.id}`, 15], [`msgip:${ip}`, 40]]);
     if (!today) return json({ error: "سقف پیام امروز پر شده است" }, 429, h);
     if (!perChat || !perIp)
       return json({ error: "خیلی سریع پیام می‌دهید؛ کمی صبر کنید" }, 429, h);
     if (!(await lock(c.id))) return json({ error: "پاسخ قبلی هنوز در حال آماده‌شدن است" }, 409, h);
-    return sse((send) => respond(c.id, text, send), h);
+    return sse((send) => respond(c.id, text, send, c.status), h);
   }
   if (action === "handoff") {
     await handoff(c.id, "درخواست کاربر");

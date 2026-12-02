@@ -28,9 +28,11 @@ export const pollState = (id: string, after: number) =>
 
 export async function addMessage(id: string, role: Role, text: string): Promise<Message> {
   const now = Date.now();
+  // درج پیام و به‌روزرسانی گفتگو در یک رفت‌وبرگشت
   const [m] = await q<Message>(
-    "INSERT INTO messages(conversation_id,role,text,created_at) VALUES($1,$2,$3,$4) RETURNING *", [id, role, text, now]);
-  await q("UPDATE conversations SET updated_at=$2, unread=unread+$3 WHERE id=$1", [id, now, role === "user" ? 1 : 0]);
+    `WITH u AS (UPDATE conversations SET updated_at=$4, unread=unread+$5 WHERE id=$1)
+     INSERT INTO messages(conversation_id,role,text,created_at) VALUES($1,$2,$3,$4) RETURNING *`,
+    [id, role, text, now, role === "user" ? 1 : 0]);
   return m;
 }
 
@@ -57,12 +59,12 @@ export async function lock(id: string) {
 }
 
 /** منطق اصلی: سؤال متداول ← هوش مصنوعی ← پشتیبان انسانی. پیش از فراخوانی باید lock گرفته شود. */
-export async function respond(id: string, text: string, emit: (event: string, data: unknown) => void) {
+export async function respond(id: string, text: string, emit: (event: string, data: unknown) => void, known: Status = "ai") {
   try {
-    if ((await conversation(id))?.status === "closed") await setStatus(id, "ai");
+    if (known === "closed") { await setStatus(id, "ai"); known = "ai"; }
     emit("message", await addMessage(id, "user", text));
     const status = async () => (await conversation(id))?.status;
-    if ((await status()) !== "ai") return;
+    if (known !== "ai") return;
 
     const toHuman = async (reason: string) => {
       (await handoff(id, reason)).forEach((m) => emit("message", m));

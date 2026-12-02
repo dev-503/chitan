@@ -24,5 +24,19 @@ export async function allow(key: string, max: number, windowSec = 60) {
   return row.n <= max;
 }
 
+/** چند محدودیت با یک پرس‌وجو؛ فقط وقتی همه مجاز باشند true. نتیجه به ترتیب ورودی است. */
+export async function allowMany(rules: [key: string, max: number, windowSec?: number][]) {
+  const now = Date.now(), params: (string | number)[] = [now];
+  const values = rules.map(([key, , sec = 60], i) => { params.push(key, now + sec * 1000); return `($${i * 2 + 2},1,$${i * 2 + 3})`; });
+  const rows = await q<{ key: string; n: number }>(
+    `INSERT INTO ratelimits(key,n,reset) VALUES ${values.join(",")}
+     ON CONFLICT(key) DO UPDATE SET
+       n = CASE WHEN ratelimits.reset < $1 THEN 1 ELSE ratelimits.n + 1 END,
+       reset = CASE WHEN ratelimits.reset < $1 THEN excluded.reset ELSE ratelimits.reset END
+     RETURNING key, n`, params);
+  const n = new Map(rows.map((r) => [r.key, r.n]));
+  return rules.map(([key, max]) => (n.get(key) ?? 0) <= max);
+}
+
 export const clientIp = (req: Request) =>
   req.headers.get("x-real-ip") || req.headers.get("x-forwarded-for")?.split(",").pop()?.trim() || "local";
