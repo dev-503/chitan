@@ -5,10 +5,10 @@ export type Role = "user" | "ai" | "agent" | "system";
 export type Message = { id: number; conversation_id: string; role: Role; text: string; created_at: number };
 export type Conversation = {
   id: string; token_hash: string; status: Status; contact: string; page: string;
-  unread: number; handoff_reason: string; created_at: number; updated_at: number;
+  name: string; unread: number; handoff_reason: string; created_at: number; updated_at: number;
 };
-export type Faq = { id: number; question: string; answer: string; sort: number; active: boolean };
-export type Knowledge = { id: number; title: string; content: string };
+export type Faq = { id: number; question: string; answer: string; sort: number; active: boolean; knowledge_id: number | null };
+export type Knowledge = { id: number; title: string; content: string; source_url: string; fetched_at: number };
 export type Product = {
   url: string; name: string; description: string; price: string; currency: string;
   availability: string; sku: string; brand: string; updated_at: number;
@@ -16,7 +16,7 @@ export type Product = {
 
 // اعداد زمان از نوع DOUBLE PRECISION و شناسه‌ها SERIAL هستند تا در JS عدد بمانند
 /** با هر تغییر در ساختار جدول‌ها این عدد را زیاد کنید */
-const SCHEMA_VERSION = "2";
+const SCHEMA_VERSION = "3";
 const SCHEMA = `
 SELECT pg_advisory_xact_lock(727274);
 CREATE TABLE IF NOT EXISTS conversations (
@@ -45,10 +45,16 @@ CREATE TABLE IF NOT EXISTS crawl_pages (
   fetched_at DOUBLE PRECISION NOT NULL DEFAULT 0
 );
 ALTER TABLE crawl_pages ADD COLUMN IF NOT EXISTS lastmod TEXT NOT NULL DEFAULT '';
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS name TEXT NOT NULL DEFAULT '';
+ALTER TABLE faqs ADD COLUMN IF NOT EXISTS knowledge_id INTEGER;
+ALTER TABLE knowledge ADD COLUMN IF NOT EXISTS source_url TEXT NOT NULL DEFAULT '';
+ALTER TABLE knowledge ADD COLUMN IF NOT EXISTS fetched_at DOUBLE PRECISION NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS crawl_queue ON crawl_pages(status, fetched_at);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS usage (day TEXT NOT NULL, kind TEXT NOT NULL, count INTEGER NOT NULL, PRIMARY KEY (day, kind));
 CREATE TABLE IF NOT EXISTS ratelimits (key TEXT PRIMARY KEY, n INTEGER NOT NULL, reset DOUBLE PRECISION NOT NULL);
+-- حداکثر توکن ۵۰۰ برای مدل‌های استدلالی کم بود و پاسخ خالی می‌شد
+UPDATE settings SET value='1000' WHERE key='maxTokens' AND value='500';
 `;
 
 // ایندکس سه‌حرفی جستجو را سریع می‌کند؛ اگر افزونه در دسترس نبود، بدون آن هم کار می‌کند

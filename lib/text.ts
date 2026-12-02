@@ -13,6 +13,13 @@ export function normalize(s: string): string {
 }
 
 const STOP = new Set(normalize("و در به از که را با برای این آن است هست من تو ما شما یک چه می ها های آیا لطفا سلام شود شد کنم کنید دارم دارید دارد داری چطور چگونه چقدر چند یا تا هم اگر خود می‌خوام میخوام خواهم قیمت موجود the a an is are of to in and or").split(" "));
+/** ریشهٔ ساده: «هدفون‌ها»، «هدفونی»، «شارژرهای» به همان کلمهٔ پایه می‌رسند */
+export const stem = (w: string) => {
+  let s = w;
+  for (const [suf, min] of [["های", 3], ["ها", 3], ["ترین", 3], ["تری", 3], ["تر", 3], ["ان", 4], ["ات", 4], ["ین", 4], ["ای", 4], ["ی", 4]] as const)
+    if (s.length - suf.length >= min && s.endsWith(suf)) { s = s.slice(0, -suf.length); break; }
+  return s;
+};
 const tokensOf = (normalized: string) => [...new Set(normalized.split(" ").filter((t) => t.length > 1 && !STOP.has(t)))];
 export const tokens = (s: string) => tokensOf(normalize(s));
 

@@ -46,3 +46,21 @@ export function searchError(e: unknown) {
   if (status === "429") return "سقف درخواست Keenable پر شده";
   return status ? `Keenable خطای ${status} داد` : "پاسخی از Keenable دریافت نشد";
 }
+
+/** پرسش‌هایی که فقط با اطلاعات داخلی فروشگاه جواب می‌گیرند؛ جستجوی وب برایشان بی‌معنی است */
+const STORE_ONLY = /(قیمت|چند تومان|چقدر می|موجود|ناموجود|سفارش|پیگیری|ارسال|پست|پرداخت|درگاه|تخفیف|کد تخفیف|مرجوع|بازگشت وجه|گارانتی|ضمانت|فاکتور|آدرس|تلفن|ساعت کاری)/;
+/** نشانه‌های پرسش فنی/تخصصی */
+const TECHNICAL = /(سازگار|پشتیبانی می|چند وات|وات|آمپر|ولت|ظرفیت|میلی ?آمپر|استاندارد|تفاوت|فرق|مقایسه|بهتر|چطور کار|چگونه|مشخصات|نسل|بلوتوث|usb|type.?c|pd|qc|gan|anc|hdmi|مگاپیکسل|رزولوشن|مناسب .*(گوشی|لپ ?تاپ|آیفون|سامسونگ|شیائومی)|کدام|چیست|یعنی چه|فناوری|تکنولوژی|توضیح)/i;
+
+export const isStoreOnly = (text: string) => STORE_ONLY.test(text);
+
+/**
+ * تصمیم هوشمند: وب وقتی لازم است که پایگاه دانش جوابی ندارد، یا پرسش فنی است
+ * (دانش داخلی «چه محصولی دارید» را می‌گوید و وب «چه ویژگی‌ای دارد» را کامل می‌کند).
+ */
+export function shouldSearch(text: string, kbHits: number) {
+  const t = text.normalize("NFKC");
+  if (t.trim().length < 6) return false;
+  if (STORE_ONLY.test(t) && !TECHNICAL.test(t)) return false;
+  return kbHits === 0 || TECHNICAL.test(t);
+}

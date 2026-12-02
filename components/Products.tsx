@@ -27,11 +27,11 @@ export default function Products() {
     if (!form) return;
     stop.current = false; setRunning(true); setMsg("");
     try {
-      await api("settings", { sitemapUrl: form.sitemapUrl.trim(), productPattern: form.productPattern.trim(), descriptionSelector: form.descriptionSelector.trim() });
+      await api("settings", { sitemapUrl: form.sitemapUrl.split(/[\s,]+/).filter(Boolean).join("\n"), productPattern: form.productPattern.trim(), descriptionSelector: form.descriptionSelector.trim() });
       if (fresh) {
         setMsg("در حال خواندن سایت‌مپ…");
-        const d = await api<{ found: number; sync: Sync }>("sync/discover", {});
-        setProgress(d.sync); setMsg(`${fa(d.found)} صفحه پیدا شد.`);
+        const d = await api<{ found: number; sitemaps: number; failed: string[]; sync: Sync }>("sync/discover", {});
+        setProgress(d.sync); setMsg(`${fa(d.found)} صفحه از ${fa(d.sitemaps)} سایت‌مپ پیدا شد.${d.failed.length ? ` ⚠ ناموفق: ${d.failed.join("، ")}` : ""}`);
       }
       // هر دسته یک درخواست کوتاه است تا از سقف زمان سرور بیشتر نشود
       while (!stop.current) {
@@ -54,7 +54,7 @@ export default function Products() {
           {config.data && (config.data.cron ? " به‌روزرسانی خودکار روزانه فعال است." : " برای به‌روزرسانی خودکار، CRON_SECRET را تنظیم کنید.")}
         </p>
         <div className="grid2">
-          <label>نشانی سایت‌مپ<input className="field" dir="ltr" type="url" required placeholder="https://example.com/sitemap.xml"
+          <label>نشانی سایت‌مپ‌ها (هر خط یکی؛ اگر سایت چند سایت‌مپ محصول دارد همه را بگذارید)<textarea className="field" dir="ltr" rows={3} required placeholder={"https://example.com/product-sitemap1.xml\nhttps://example.com/product-sitemap2.xml"}
             value={form?.sitemapUrl ?? ""} onChange={(e) => setForm({ ...form!, sitemapUrl: e.target.value })} /></label>
           <label>بخشی از نشانی صفحهٔ محصول (خالی = همه)<input className="field" dir="ltr" placeholder="/product"
             value={form?.productPattern ?? ""} onChange={(e) => setForm({ ...form!, productPattern: e.target.value })} /></label>

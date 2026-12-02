@@ -7,6 +7,10 @@ export const DEFAULTS = {
   instructions: "لحن مؤدب، صمیمی و کوتاه داشته باش.",
   theme: "dark" as "dark" | "light" | "auto",
   position: "left" as "left" | "right",
+  offsetBottom: 20,
+  offsetSide: 20,
+  prechat: true,
+  prechatIntro: "برای شروع گفتگو، لطفاً اطلاعات زیر را وارد کنید.",
   aiEnabled: true,
   model: "",
   aiBaseUrl: "",
@@ -16,12 +20,12 @@ export const DEFAULTS = {
   webDailyLimit: 100,
   perChatLimit: 30,
   descriptionSelector: "",
-  maxTokens: 500,
+  maxTokens: 1000,
   dailyAiLimit: 1000,
   handoffMessage: "گفتگو به پشتیبانی منتقل شد. همکاران ما به‌زودی همین‌جا پاسخ می‌دهند.",
   offlineMessage: "الان پشتیبان آنلاین نیست. شماره موبایل یا ایمیل خود را بگذارید تا پیگیری کنیم.",
   allowedOrigins: "",
-  sitemapUrl: "",
+  sitemapUrl: "", // چند نشانی، هر کدام در یک خط
   productPattern: "/product",
 };
 export type Settings = typeof DEFAULTS;
@@ -32,7 +36,8 @@ const g = globalThis as unknown as { __settings?: { at: number; v: Settings } };
 export async function settings(fresh = false): Promise<Settings> {
   if (!fresh && g.__settings && Date.now() - g.__settings.at < 30_000) return g.__settings.v;
   const out: Record<string, unknown> = { ...DEFAULTS };
-  for (const row of await q<{ key: string; value: string }>("SELECT key,value FROM settings"))
+  // کلیدهای داخلی (با _ شروع می‌شوند) مثل لوگو و کلیدها بارگیری نمی‌شوند
+  for (const row of await q<{ key: string; value: string }>("SELECT key,value FROM settings WHERE left(key,1)<>'_'"))
     if (row.key in DEFAULTS) out[row.key] = JSON.parse(row.value);
   g.__settings = { at: Date.now(), v: out as Settings };
   return out as Settings;
@@ -47,7 +52,7 @@ export async function saveSettings(input: Record<string, unknown>) {
     let v = input[key];
     if (typeof v !== typeof def) continue;
     if (typeof v === "string") v = v.slice(0, 4000);
-    if (typeof v === "number") v = Math.max(0, Math.min(Math.round(v) || 0, key === "maxTokens" ? 4000 : 1_000_000));
+    if (typeof v === "number") v = Math.max(0, Math.min(Math.round(v) || 0, key === "maxTokens" ? 4000 : key.startsWith("offset") ? 400 : 1_000_000));
     if (key === "theme" && !["dark", "light", "auto"].includes(v as string)) continue;
     if (key === "position" && !["left", "right"].includes(v as string)) continue;
     await put(key, JSON.stringify(v));

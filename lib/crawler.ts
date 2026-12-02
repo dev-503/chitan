@@ -185,6 +185,57 @@ export function extractProduct(html: string, selector = "") {
   };
 }
 
+/* ───────── صفحه‌های سایت برای پایگاه دانش ───────── */
+
+const between = (html: string, tag: string) => {
+  const start = new RegExp(`<${tag}[\\s>]`, "i").exec(html);
+  if (!start) return "";
+  const end = html.toLowerCase().lastIndexOf(`</${tag}>`);
+  return end > start.index ? html.slice(start.index, end) : "";
+};
+
+/** عنوان و متن اصلی یک صفحه (بدون منو، پاورقی و فرم) */
+export function extractPage(html: string, selector = "") {
+  const m = meta(html);
+  const title = clean(/<title[^>]*>([\s\S]*?)<\/title>/i.exec(html)?.[1] ?? m["og:title"] ?? "", 200) || clean(m["og:title"], 200);
+  const body = (selector && elementHtml(html, selector)) || between(html, "main") || between(html, "article") || between(html, "body") || html;
+  const text = htmlToText(body
+    .replace(/<(nav|header|footer|aside|select|iframe)\b[\s\S]*?<\/\1>/gi, " "))
+    .slice(0, 20_000);
+  return { title: title.replace(/\s*[|\-–—]\s*[^|\-–—]{2,40}$/, "") || title, text };
+}
+
+export async function fetchPage(url: string, selector = "") {
+  const u = new URL(url);
+  if (!/^https?:$/.test(u.protocol)) throw new Error("نشانی نامعتبر");
+  const res = await safeFetch(u.href);
+  if (res.status !== 200) throw new Error(`HTTP ${res.status}`);
+  const page = extractPage(res.text, selector);
+  if (page.text.length < 40) throw new Error("متنی در صفحه پیدا نشد");
+  return { ...page, url: u.href };
+}
+
+/** افزودن یا به‌روزرسانی مطلب پایگاه دانش از نشانی یک صفحه */
+export async function savePage(url: string, selector = "") {
+  const p = await fetchPage(url, selector);
+  const title = p.title || new URL(p.url).pathname;
+  const search = normalize(`${title} ${p.text}`);
+  const row = await one<{ id: number }>("SELECT id FROM knowledge WHERE source_url=$1", [p.url]);
+  if (row) await q("UPDATE knowledge SET title=$2, content=$3, search=$4, fetched_at=$5 WHERE id=$1", [row.id, title, p.text, search, Date.now()]);
+  else await q("INSERT INTO knowledge(title,content,search,source_url,fetched_at) VALUES($1,$2,$3,$4,$5)", [title, p.text, search, p.url, Date.now()]);
+  return { url: p.url, title, chars: p.text.length, updated: !!row };
+}
+
+/** مطلب‌هایی که از صفحه ساخته شده‌اند و بیش از ۳ روز از خواندنشان گذشته */
+export async function refreshPages(limit = 4) {
+  const stale = await q<{ source_url: string }>(
+    "SELECT source_url FROM knowledge WHERE source_url<>'' AND fetched_at<$1 ORDER BY fetched_at LIMIT $2", [Date.now() - 3 * DAY, limit]);
+  for (const r of stale) await savePage(r.source_url).catch(async (e) => {
+    console.error("[page]", r.source_url, (e as Error).message);
+    await q("UPDATE knowledge SET fetched_at=$2 WHERE source_url=$1", [r.source_url, Date.now() - 2 * DAY]); // فردا دوباره
+  });
+}
+
 /* ───────── همگام‌سازی مرحله‌ای (سازگار با محدودیت زمان Vercel) ───────── */
 
 const host = (u: string) => new URL(u).hostname.replace(/^www\./, "");
@@ -192,16 +243,21 @@ const host = (u: string) => new URL(u).hostname.replace(/^www\./, "");
 const DAY = 86_400_000;
 
 /** force: همه دوباره خوانده شوند؛ وگرنه فقط صفحه‌های تازه، تغییرکرده، ناموفق یا قدیمی */
+export const sitemapList = (value: string) => [...new Set(value.split(/[\s,]+/).filter((u) => /^https?:\/\//i.test(u)))].slice(0, 20);
+
 export async function discover(force = false) {
   const s = await settings(true);
-  if (!s.sitemapUrl) throw new Error("نشانی سایت‌مپ را وارد کنید");
-  const site = host(s.sitemapUrl);
+  const roots = sitemapList(s.sitemapUrl);
+  if (!roots.length) throw new Error("نشانی سایت‌مپ را وارد کنید");
+  // سایت‌مپ‌ها می‌توانند از چند دامنه یا زیردامنه باشند؛ هر صفحه باید هم‌دامنهٔ یکی از آن‌ها باشد
+  const sites = new Set(roots.map(host));
   const patterns = s.productPattern.split(/[,\n]/).map((x) => x.trim()).filter(Boolean);
-  const queue = [s.sitemapUrl], seen = new Set<string>(), pages = new Map<string, string>();
+  const queue = [...roots], seen = new Set<string>(), pages = new Map<string, string>();
   const deadline = Date.now() + 40_000;
   let complete = true;
+  const failed: string[] = [];
   while (queue.length) {
-    if (seen.size >= 50 || pages.size >= MAX_URLS || Date.now() > deadline) { complete = false; break; }
+    if (seen.size >= 80 || pages.size >= MAX_URLS || Date.now() > deadline) { complete = false; break; }
     const url = queue.shift()!;
     if (seen.has(url)) continue;
     seen.add(url);
@@ -212,7 +268,7 @@ export async function discover(force = false) {
       for (const loc of locs) {
         let u: URL;
         try { u = new URL(loc); } catch { continue; }
-        if (host(u.href) !== site) continue;
+        if (!sites.has(host(u.href))) continue;
         if (index) queue[/product/i.test(u.href) ? "unshift" : "push"](u.href);
         else {
           let readable = u.href;
@@ -222,11 +278,12 @@ export async function discover(force = false) {
         }
       }
     } catch (e) {
-      if (url === s.sitemapUrl) throw new Error(`خواندن سایت‌مپ ناموفق بود: ${(e as Error).message}`);
+      if (roots.includes(url)) failed.push(`${url} (${(e as Error).message})`);
       complete = false;
     }
   }
-  if (!pages.size) throw new Error("هیچ صفحه‌ای مطابق الگو در سایت‌مپ پیدا نشد");
+  if (failed.length) complete = false; // سایت‌مپ ناموفق باشد، صفحه‌هایش حذف نشوند
+  if (!pages.size) throw new Error(failed.length ? `خواندن سایت‌مپ ناموفق بود: ${failed[0]}` : "هیچ صفحه‌ای مطابق الگو در سایت‌مپ پیدا نشد");
   const list = [...pages], now = Date.now();
   for (let i = 0; i < list.length; i += 400) {
     const part = list.slice(i, i + 400), n = part.length * 2;
@@ -249,7 +306,7 @@ export async function discover(force = false) {
       await q(`DELETE FROM products WHERE url IN (${marks})`, urls);
     }
   }
-  return { found: pages.size, complete };
+  return { found: pages.size, complete, sitemaps: roots.length, failed };
 }
 
 async function processPage(url: string) {
@@ -300,7 +357,8 @@ export async function processBatch(size = 6) {
 
 export async function cronSync() {
   const deadline = Date.now() + 40_000;
-  if (!(await settings(true)).sitemapUrl) return { skipped: true };
+  await refreshPages().catch((e) => console.error("[pages]", (e as Error).message));
+  if (!sitemapList((await settings(true)).sitemapUrl).length) return { skipped: true };
   if (!(await syncStatus()).pending) await discover();
   while (Date.now() < deadline && (await processBatch(6))) { /* تا پایان زمان */ }
   return syncStatus();

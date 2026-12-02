@@ -4,7 +4,7 @@ import { sse } from "./sse";
 import { COOKIE, configured, cookieValue, createSession, randomId, safeEqual, sha, validSession } from "./auth";
 import { allow, allowLocal, clientIp } from "./ratelimit";
 import { addMessage, conversation, handoff, lock, messagesAfter, pollState, publicConversation, respond, setStatus } from "./chat";
-import { cronSync, discover, processBatch, syncStatus } from "./crawler";
+import { cronSync, discover, processBatch, savePage, syncStatus } from "./crawler";
 import { normalize } from "./text";
 import { clearFaqCache } from "./search";
 import { aiConfig, aiError, checkBase, listModels, saveAiConfig } from "./aiconfig";
@@ -16,6 +16,12 @@ type Body = Record<string, unknown>;
 const json = (data: unknown, status = 200, headers: Record<string, string> = {}) =>
   Response.json(data, { status, headers: { "Cache-Control": "no-store", ...headers } });
 const str = (v: unknown, max: number) => (typeof v === "string" ? v.trim().slice(0, max) : "");
+/** موبایل ایران: ارقام فارسی/عربی، +98 و 0098 پذیرفته و به 09xxxxxxxxx تبدیل می‌شود */
+export function mobile(v: unknown) {
+  const d = String(v ?? "").replace(/[۰-۹]/g, (c) => String(c.charCodeAt(0) - 0x06f0)).replace(/[٠-٩]/g, (c) => String(c.charCodeAt(0) - 0x0660)).replace(/[\s\-()]/g, "");
+  const m = /^(?:\+98|0098|98|0)?(9\d{9})$/.exec(d);
+  return m ? `0${m[1]}` : "";
+}
 const TOO_MANY = "درخواست‌ها زیاد است؛ کمی صبر کنید";
 
 async function readBody(req: Request): Promise<Body> {
@@ -57,6 +63,14 @@ async function visitor(token: string, id: string): Promise<Conversation | null> 
 async function chatApi(req: Request, action: string, url: URL): Promise<Response> {
   const ip = clientIp(req);
   if (!allowLocal(`ip:${ip}`, 120)) return json({ error: TOO_MANY }, 429, { "Access-Control-Allow-Origin": "*" });
+  if (action === "logo" && req.method === "GET") {
+    const row = await one<{ value: string }>("SELECT value FROM settings WHERE key='_logo'");
+    const m = row && /^data:(image\/(?:png|jpeg|webp));base64,(.+)$/.exec(row.value);
+    if (!m) return json({ error: "پیدا نشد" }, 404);
+    return new Response(Buffer.from(m[2], "base64"), { headers: {
+      "Content-Type": m[1], "X-Content-Type-Options": "nosniff", "Cross-Origin-Resource-Policy": "cross-origin",
+      "Cache-Control": "public, max-age=86400", "Vercel-CDN-Cache-Control": "max-age=604800" } });
+  }
   const h = await cors(req);
   if (!h) return json({ error: "این دامنه مجاز نیست" }, 403);
   if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: h });
@@ -64,9 +78,14 @@ async function chatApi(req: Request, action: string, url: URL): Promise<Response
   if (action === "config" && req.method === "GET") {
     const s = await settings();
     // پاسخ عمومی است و در CDN ورسل کش می‌شود؛ بیشتر بازدیدها به تابع سرور نمی‌رسند
-    const faqs = await q<{ question: string }>("SELECT question FROM faqs WHERE active ORDER BY sort, id LIMIT 6");
+    const [faqs, logo] = await Promise.all([
+      q<{ question: string }>("SELECT question FROM faqs WHERE active ORDER BY sort, id LIMIT 6"),
+      one<{ v: string }>("SELECT left(md5(value),8) AS v FROM settings WHERE key='_logo'"),
+    ]);
     return json({
       botName: s.botName, welcome: s.welcome, theme: s.theme, position: s.position,
+      offsetBottom: s.offsetBottom, offsetSide: s.offsetSide, prechat: s.prechat, prechatIntro: s.prechatIntro,
+      logo: logo ? `/api/chat/logo?v=${logo.v}` : "",
       suggestions: s.suggestions.split("\n").map((x) => x.trim()).filter(Boolean).slice(0, 5),
       faqs: faqs.map((f) => f.question),
     }, 200, {
@@ -79,9 +98,14 @@ async function chatApi(req: Request, action: string, url: URL): Promise<Response
   if (action === "session" && req.method === "POST") {
     if (!(await allow(`new:${ip}`, 10, 600))) return json({ error: TOO_MANY }, 429, h);
     const body = await readBody(req);
+    const name = str(body.name, 80).replace(/\s+/g, " "), phone = mobile(body.phone);
+    if ((await settings()).prechat) {
+      if (name.length < 2) return json({ error: "نام و نام خانوادگی را وارد کنید" }, 400, h);
+      if (!phone) return json({ error: "شمارهٔ موبایل معتبر نیست (مثل ۰۹۱۲۱۲۳۴۵۶۷)" }, 400, h);
+    }
     const id = randomId(12), token = randomId(24), now = Date.now();
-    await q("INSERT INTO conversations(id,token_hash,page,created_at,updated_at) VALUES($1,$2,$3,$4,$4)",
-      [id, sha(token), str(body.page, 500), now]);
+    await q("INSERT INTO conversations(id,token_hash,page,name,contact,created_at,updated_at) VALUES($1,$2,$3,$4,$5,$6,$6)",
+      [id, sha(token), str(body.page, 500), name, phone, now]);
     return json({ id, token }, 201, h);
   }
 
@@ -194,7 +218,7 @@ async function adminApi(req: Request, parts: string[], url: URL): Promise<Respon
       if (v === url.searchParams.get("v")) return json({ v, thread });
       const list = await q<Conversation & { last: string }>(
         `SELECT c.*, m.last FROM conversations c
-         JOIN LATERAL (SELECT left(text,90) AS last FROM messages WHERE conversation_id=c.id ORDER BY id DESC LIMIT 1) m ON TRUE
+         LEFT JOIN LATERAL (SELECT left(text,90) AS last FROM messages WHERE conversation_id=c.id ORDER BY id DESC LIMIT 1) m ON TRUE
          ORDER BY (c.status='waiting') DESC, c.updated_at DESC LIMIT 100`);
       const used = Object.fromEntries((await q<{ kind: string; count: number }>(
         "SELECT kind, count FROM usage WHERE day=$1", [today()])).map((r) => [r.kind, r.count]));
@@ -228,28 +252,59 @@ async function adminApi(req: Request, parts: string[], url: URL): Promise<Respon
   }
 
   if (res === "faqs") {
-    if (method === "GET") return json({ list: await q<Faq>("SELECT id,question,answer,sort,active FROM faqs ORDER BY sort, id") });
+    if (method === "GET") return json({ list: await q<Faq>("SELECT id,question,answer,sort,active,knowledge_id FROM faqs ORDER BY sort, id") });
     if (method === "DELETE" && id) { await q("DELETE FROM faqs WHERE id=$1", [Number(id) || 0]); clearFaqCache(); return json({ ok: true }); }
     if (method === "POST") {
       const b = await readBody(req);
       const question = str(b.question, 300), answer = str(b.answer, 4000);
-      if (!question || !answer) return json({ error: "پرسش و پاسخ لازم است" }, 400);
-      const p = [question, answer, normalize(`${question} ${answer}`), Math.floor(Number(b.sort)) || 0, b.active !== false];
-      if (id) await q("UPDATE faqs SET question=$1,answer=$2,search=$3,sort=$4,active=$5 WHERE id=$6", [...p, Number(id) || 0]);
-      else await q("INSERT INTO faqs(question,answer,search,sort,active) VALUES($1,$2,$3,$4,$5)", p);
+      const kid = Math.floor(Number(b.knowledge_id)) || null;
+      if (kid && !(await one("SELECT 1 FROM knowledge WHERE id=$1", [kid]))) return json({ error: "مطلب انتخاب‌شده پیدا نشد" }, 400);
+      if (!question || (!answer && !kid)) return json({ error: "پرسش و پاسخ (یا یک مطلب از پایگاه دانش) لازم است" }, 400);
+      const p = [question, answer, normalize(`${question} ${answer}`), Math.floor(Number(b.sort)) || 0, b.active !== false, kid];
+      if (id) await q("UPDATE faqs SET question=$1,answer=$2,search=$3,sort=$4,active=$5,knowledge_id=$6 WHERE id=$7", [...p, Number(id) || 0]);
+      else await q("INSERT INTO faqs(question,answer,search,sort,active,knowledge_id) VALUES($1,$2,$3,$4,$5,$6)", p);
       clearFaqCache();
       return json({ ok: true });
     }
   }
 
   if (res === "knowledge") {
-    if (method === "GET") return json({ list: await q<Knowledge>("SELECT id,title,content FROM knowledge ORDER BY id DESC") });
-    if (method === "DELETE" && id) { await q("DELETE FROM knowledge WHERE id=$1", [Number(id) || 0]); return json({ ok: true }); }
+    if (method === "GET") return json({ list: await q<Knowledge>("SELECT id,title,content,source_url,fetched_at FROM knowledge ORDER BY id DESC") });
+    if (method === "DELETE" && id) {
+      await q("DELETE FROM knowledge WHERE id=$1", [Number(id) || 0]);
+      clearFaqCache();
+      return json({ ok: true });
+    }
+    // ایمپورت گروهی (فایل‌های Markdown که مرورگر خوانده)
+    if (method === "POST" && id === "import") {
+      const b = await readBody(req);
+      const items = (Array.isArray(b.items) ? b.items : []).slice(0, 200)
+        .map((i: Body) => ({ title: str(i?.title, 200), content: str(i?.content, 50_000) })).filter((i) => i.title && i.content);
+      if (!items.length) return json({ error: "مطلب معتبری در فایل‌ها پیدا نشد" }, 400);
+      for (const i of items)
+        await q("INSERT INTO knowledge(title,content,search) VALUES($1,$2,$3)", [i.title, i.content, normalize(`${i.title} ${i.content}`)]);
+      return json({ imported: items.length });
+    }
+    // افزودن از نشانی صفحه‌های سایت، و به‌روزرسانی یک مطلب صفحه‌ای
+    if (method === "POST" && id === "pages") {
+      const b = await readBody(req);
+      const urls = [...new Set((Array.isArray(b.urls) ? b.urls : String(b.urls ?? "").split(/[\s,]+/)).map((u: unknown) => str(u, 500)).filter((u: string) => /^https?:\/\//i.test(u)))].slice(0, 10) as string[];
+      if (!urls.length) return json({ error: "نشانی معتبر (با http یا https) وارد کنید" }, 400);
+      const selector = str(b.selector, 100);
+      const results = await Promise.all(urls.map((u) => savePage(u, selector).then((r) => ({ ok: true as const, ...r }), (e: Error) => ({ ok: false as const, url: u, error: e.message }))));
+      return json({ results });
+    }
+    if (method === "POST" && sub === "refresh" && id) {
+      const row = await one<{ source_url: string }>("SELECT source_url FROM knowledge WHERE id=$1", [Number(id) || 0]);
+      if (!row?.source_url) return json({ error: "این مطلب از صفحه ساخته نشده" }, 400);
+      try { return json(await savePage(row.source_url)); } catch (e) { return json({ error: (e as Error).message }, 400); }
+    }
     if (method === "POST") {
       const b = await readBody(req);
       const title = str(b.title, 200), content = str(b.content, 50_000);
       if (!title || !content) return json({ error: "عنوان و متن لازم است" }, 400);
       const p = [title, content, normalize(`${title} ${content}`)];
+      clearFaqCache();
       if (id) await q("UPDATE knowledge SET title=$1,content=$2,search=$3 WHERE id=$4", [...p, Number(id) || 0]);
       else await q("INSERT INTO knowledge(title,content,search) VALUES($1,$2,$3)", p);
       return json({ ok: true });
@@ -273,6 +328,17 @@ async function adminApi(req: Request, parts: string[], url: URL): Promise<Respon
     } catch (e) {
       return json({ error: (e as Error).message }, 400);
     }
+  }
+
+  if (res === "logo" && method === "POST") {
+    const b = await readBody(req);
+    if (b.remove === true) { await q("DELETE FROM settings WHERE key='_logo'"); return json({ ok: true }); }
+    const data = str(b.data, 400_000), m = /^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/=]+)$/.exec(data);
+    const head = m ? Buffer.from(m[2].slice(0, 24), "base64") : Buffer.alloc(0);
+    const magic = m?.[1] === "png" ? head.subarray(0, 4).toString("hex") === "89504e47" : m?.[1] === "jpeg" ? head[0] === 0xff && head[1] === 0xd8 : head.subarray(0, 4).toString() === "RIFF";
+    if (!m || !magic || data.length > 300_000) return json({ error: "فقط تصویر PNG، JPG یا WebP تا حدود ۲۰۰ کیلوبایت" }, 400);
+    await q("INSERT INTO settings(key,value) VALUES('_logo',$1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [data]);
+    return json({ ok: true });
   }
 
   if (res === "ai") {

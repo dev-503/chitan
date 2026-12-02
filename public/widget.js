@@ -26,8 +26,8 @@
 :host{all:initial}
 *{box-sizing:border-box;margin:0;padding:0;font-family:GlassArad,Vazirmatn,system-ui,sans-serif}
 .root{--ink:#fff;--muted:rgba(255,255,255,.62);--glass:rgba(16,16,18,.70);--layer:rgba(255,255,255,.09);--layer2:rgba(255,255,255,.15);--edge:rgba(255,255,255,.18);--shine:rgba(255,255,255,.55);--solid:#fff;--onsolid:#08080a;--orb:rgba(255,255,255,.13);--shadow:0 30px 80px -20px rgba(0,0,0,.6),0 8px 24px -8px rgba(0,0,0,.35);
-  position:fixed;z-index:2147483000;bottom:20px;left:20px;direction:rtl;color:var(--ink);font-size:14px;line-height:1.75;-webkit-font-smoothing:antialiased}
-.root.right{left:auto;right:20px}
+  position:fixed;z-index:2147483000;bottom:var(--b,20px);left:var(--s,20px);direction:rtl;color:var(--ink);font-size:14px;line-height:1.75;-webkit-font-smoothing:antialiased}
+.root.right{left:auto;right:var(--s,20px)}
 .root.light{--ink:#0a0a0c;--muted:rgba(10,10,12,.58);--glass:rgba(250,250,252,.72);--layer:rgba(255,255,255,.62);--layer2:rgba(255,255,255,.9);--edge:rgba(0,0,0,.09);--shine:#fff;--solid:#0a0a0c;--onsolid:#fff;--orb:rgba(0,0,0,.07);--shadow:0 30px 80px -20px rgba(0,0,0,.28),0 8px 24px -8px rgba(0,0,0,.14)}
 .glass{position:relative;background:var(--layer);border:1px solid var(--edge);box-shadow:inset 0 1px 0 -0.2px var(--shine),inset 0 -8px 18px -14px var(--shine)}
 [hidden]{display:none!important}
@@ -37,6 +37,20 @@ svg{width:22px;height:22px;display:block}
 .fab{width:62px;height:62px;border-radius:50%;display:grid;place-items:center;background:var(--glass);backdrop-filter:blur(18px) saturate(180%);-webkit-backdrop-filter:blur(18px) saturate(180%);box-shadow:inset 0 1px 1px var(--shine),inset 0 -10px 20px -12px var(--shine),var(--shadow);border:1px solid var(--edge);transition:transform .35s cubic-bezier(.3,1.6,.5,1)}
 .fab:hover{transform:scale(1.07)}.fab:active{transform:scale(.93)}
 .fab svg{width:28px;height:28px}
+.fab img,.avatar img{width:100%;height:100%;object-fit:cover;border-radius:50%;display:block}
+.fab.logo{overflow:hidden;padding:0}.fab.logo.on{padding:0}
+.avatar{overflow:hidden}
+.gate{display:none;flex:1;flex-direction:column;justify-content:center;gap:12px;padding:20px 22px;overflow-y:auto}
+.gate.show{display:flex}
+.gate p{color:var(--muted);font-size:13px;line-height:1.9}
+.gate label{display:block;font-size:12px;color:var(--muted);margin-bottom:4px}
+.gate .field{display:block;width:100%;border-radius:18px;padding:11px 14px;border:1px solid var(--edge);background:var(--layer);box-shadow:inset 0 1px 0 -0.2px var(--shine)}
+.gate .field:focus{border-color:var(--shine)}
+.gate input[type=tel]{direction:ltr;text-align:right}
+.gate .start{height:46px;border-radius:99px;background:var(--solid);color:var(--onsolid);font-weight:700;transition:transform .25s cubic-bezier(.3,1.6,.5,1)}
+.gate .start:active{transform:scale(.97)}
+.gate .err{font-size:12px;min-height:18px;text-align:center}
+.chatbody{display:contents}.gated .chatbody,.gated .agentBtn,.gated .newBtn{display:none}
 .badge{position:absolute;top:1px;right:1px;width:14px;height:14px;border-radius:50%;background:var(--solid);border:3px solid var(--onsolid);display:none}
 .unread .badge{display:block}
 .panel{position:absolute;bottom:76px;left:0;width:390px;height:min(660px,calc(100dvh - 120px));display:flex;flex-direction:column;overflow:hidden;border-radius:34px;background:var(--glass);backdrop-filter:blur(34px) saturate(190%);-webkit-backdrop-filter:blur(34px) saturate(190%);border:1px solid var(--edge);box-shadow:inset 0 1px 1px var(--shine),inset 0 0 40px -22px var(--shine),var(--shadow);transform-origin:bottom left;opacity:0;visibility:hidden;transform:translateY(14px) scale(.9);transition:opacity .22s,transform .42s cubic-bezier(.25,1.35,.45,1),visibility .22s}
@@ -139,14 +153,20 @@ textarea{resize:none;height:40px;max-height:112px}
     return n;
   };
   /** متن امن: فقط نشانی‌های http به لینک تبدیل می‌شوند (بدون innerHTML) */
+  const link = (node, href, label) => {
+    const a = el("a", "", label || "مشاهده ↗");
+    try { const u = new URL(href); if (!label) a.textContent = u.host + (u.pathname.length > 1 ? "/… ↗" : " ↗"); } catch {}
+    a.href = href; a.target = "_blank"; a.rel = "noopener noreferrer";
+    node.append(a);
+  };
+  /** متن امن با پشتیبانی از [عنوان](نشانی) و Markdown ساده؛ بدون innerHTML */
   const fill = (node, text) => {
     node.textContent = "";
-    text.split(/(https?:\/\/[^\s<>"')\]،]+)/g).forEach((part, i) => {
+    text = text.replace(/^\s{0,3}#{1,6}\s+/gm, "").replace(/^\s*[-*]\s+/gm, "• ").replace(/(\*\*|__|`)/g, "");
+    text.split(/(\[[^\]]{1,200}\]\(https?:\/\/[^\s)]+\)|https?:\/\/[^\s<>"')\]،]+)/g).forEach((part, i) => {
       if (!(i % 2)) return node.append(part);
-      const a = el("a", "", "مشاهده ↗");
-      try { const u = new URL(part); a.textContent = u.host + (u.pathname.length > 1 ? "/… ↗" : " ↗"); } catch {}
-      a.href = part; a.target = "_blank"; a.rel = "noopener noreferrer";
-      node.append(a);
+      const md = /^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/.exec(part);
+      md ? link(node, md[2], md[1]) : link(node, part, "");
     });
   };
 
@@ -172,12 +192,16 @@ textarea{resize:none;height:40px;max-height:112px}
 <button class="icon agentBtn" title="صحبت با پشتیبان" aria-label="صحبت با پشتیبان">${svg("agent")}</button>
 <button class="icon newBtn" title="گفتگوی تازه" aria-label="گفتگوی تازه">${svg("plus")}</button>
 <button class="icon closeBtn" aria-label="بستن">${svg("close")}</button></header>
-<div class="list" aria-live="polite"></div><div class="chips"></div><p class="error" role="alert"></p>
+<form class="gate glass-less" novalidate><p class="intro"></p>
+<div><label for="gn">نام و نام خانوادگی</label><input id="gn" class="field" name="name" autocomplete="name" maxlength="80" required></div>
+<div><label for="gp">شمارهٔ موبایل</label><input id="gp" class="field" name="phone" type="tel" inputmode="numeric" autocomplete="tel" maxlength="20" placeholder="09123456789" required></div>
+<p class="err" role="alert"></p><button class="start">شروع گفتگو</button></form>
+<div class="chatbody"><div class="list" aria-live="polite"></div><div class="chips"></div><p class="error" role="alert"></p>
 <div class="connect glass" role="status"><div class="row"><div class="radar"><b></b><b></b><b></b><span class="orbit"></span><div class="core">${svg("agent")}</div></div>
 <div class="info"><strong>در حال اتصال به کارشناس</strong><span class="step"></span><div class="bars"><i></i><i></i><i></i></div></div></div>
 <div class="foot"><span>زمان انتظار <time>۰۰:۰۰</time></span><button type="button" class="cancel">ادامه با دستیار هوشمند</button></div></div>
 <form class="contact glass"><input maxlength="120" placeholder="موبایل یا ایمیل شما" aria-label="موبایل یا ایمیل"><button class="chip glass">ثبت</button></form>
-<form class="composer glass"><textarea rows="1" maxlength="1000" placeholder="پیام خود را بنویسید…" aria-label="پیام"></textarea><button class="send" aria-label="ارسال" disabled>${svg("send")}</button></form></div>
+<form class="composer glass"><textarea rows="1" maxlength="1000" placeholder="پیام خود را بنویسید…" aria-label="پیام"></textarea><button class="send" aria-label="ارسال" disabled>${svg("send")}</button></form></div></div>
 <button class="fab" aria-label="باز کردن گفتگو" aria-expanded="false">${svg("chat")}<span class="badge"></span></button>`;
     // <style> داخل root است تا فقط روی همین Shadow DOM اثر بگذارد
     root.querySelector("style").textContent = CSS;
@@ -185,8 +209,32 @@ textarea{resize:none;height:40px;max-height:112px}
     document.body.append(host);
 
     const $ = (s) => root.querySelector(s);
+    if (cfg.logo) { const i = el("img"); i.src = BASE + cfg.logo; i.alt = ""; fab0(i); }
+    function fab0(i) { const f = root.querySelector(".fab"); f.classList.add("logo"); f.replaceChildren(i, el("span", "badge")); }
     const list = $(".list"), chips = $(".chips"), input = $("textarea"), send = $(".send"), error = $(".error"), fab = $(".fab");
     const contact = $(".contact");
+    // مشخصات بازدیدکننده (برای فرم پیش از گفتگو) فقط در همین مرورگر می‌ماند
+    const who = { get() { try { return JSON.parse(localStorage.getItem(KEY + ":who")); } catch { return null; } },
+      set(v) { try { localStorage.setItem(KEY + ":who", JSON.stringify(v)); } catch {} } };
+    let profile = who.get();
+    const gate = $(".gate"), needGate = () => !!cfg.prechat && !profile && !session;
+    function paintGate() {
+      const on = needGate();
+      gate.classList.toggle("show", on); root.querySelector(".panel").classList.toggle("gated", on);
+      $(".gate .intro").textContent = cfg.prechatIntro || "";
+    }
+    const digits = (v) => v.replace(/[۰-۹]/g, (c) => c.charCodeAt(0) - 1776).replace(/[٠-٩]/g, (c) => c.charCodeAt(0) - 1632).replace(/[\s\-()]/g, "");
+    gate.onsubmit = (e) => {
+      e.preventDefault();
+      const nameEl = $("#gn"), phoneEl = $("#gp");
+      const name = nameEl.value.trim().replace(/\s+/g, " "), phone = /^(?:\+98|0098|98|0)?(9\d{9})$/.exec(digits(phoneEl.value));
+      const err = $(".gate .err");
+      if (name.length < 2) { err.textContent = "نام و نام خانوادگی را وارد کنید"; nameEl.focus(); return; }
+      if (!phone) { err.textContent = "شمارهٔ موبایل معتبر نیست (مثل ۰۹۱۲۱۲۳۴۵۶۷)"; phoneEl.focus(); return; }
+      err.textContent = "";
+      profile = { name, phone: "0" + phone[1] }; who.set(profile);
+      paintGate(); setTimeout(() => input.focus(), 60);
+    };
     let session = store.get(), status = session?.status || "ai", online = true, lastActive = Date.now();
     let last = 0, seen = new Set(), open = false, sending = false, pollTimer, delay = 3000, loaded = false, fontLoaded = false, contactSaved = false;
 
@@ -225,7 +273,12 @@ textarea{resize:none;height:40px;max-height:112px}
     const theme = () => root.classList.toggle("light", cfg.theme === "light" || (cfg.theme === "auto" && media.matches));
     theme(); media.addEventListener?.("change", theme);
     root.classList.toggle("right", cfg.position === "right");
+    root.style.setProperty("--b", (Number(cfg.offsetBottom) >= 0 ? Number(cfg.offsetBottom) : 20) + "px");
+    root.style.setProperty("--s", (Number(cfg.offsetSide) >= 0 ? Number(cfg.offsetSide) : 20) + "px");
     $(".title b").textContent = cfg.botName;
+    // لوگوی سفارشی: روی دکمه و سربرگ (فقط از همین سرور بارگذاری می‌شود)
+    const logo = () => { const i = el("img"); i.src = BASE + cfg.logo; i.alt = ""; i.decoding = "async"; return i; };
+    if (cfg.logo) $(".avatar").replaceChildren(logo());
 
     const setError = (t = "") => { error.textContent = t; };
     const bottom = () => { list.scrollTop = list.scrollHeight; };
@@ -275,6 +328,7 @@ textarea{resize:none;height:40px;max-height:112px}
         });
         list.append(box);
       }
+      paintGate();
       chips.textContent = "";
       cfg.suggestions.forEach((s) => {
         const b = el("button", "chip glass", s);
@@ -299,12 +353,13 @@ textarea{resize:none;height:40px;max-height:112px}
     async function api(action, body) {
       const r = await post(action, body);
       if (r.status === 401) { session = null; store.set(null); status = "ai"; reset(); throw new Error("گفتگوی قبلی منقضی شده؛ دوباره بفرستید"); }
+      if (r.status === 400 && action === "session") { profile = null; who.set(null); paintGate(); }
       if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || "ارسال ناموفق بود");
       return r;
     }
     async function ensureSession() {
       if (session) return;
-      session = await (await api("session", { page: location.href })).json();
+      session = await (await api("session", { page: location.href, name: profile?.name, phone: profile?.phone })).json();
       store.set(session);
     }
     const setStatus = (d) => {
@@ -409,7 +464,9 @@ textarea{resize:none;height:40px;max-height:112px}
       lastActive = Date.now();
       root.classList.toggle("open", open);
       fab.setAttribute("aria-expanded", open);
-      fab.innerHTML = svg(open ? "close" : "chat") + '<span class="badge"></span>';
+      fab.innerHTML = (cfg.logo && !open ? "" : svg(open ? "close" : "chat")) + '<span class="badge"></span>';
+      if (cfg.logo && !open) fab.prepend(logo());
+      fab.classList.toggle("logo", !!cfg.logo && !open);
       if (open) {
         root.classList.remove("unread");
         if (!fontLoaded) {

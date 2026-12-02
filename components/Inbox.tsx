@@ -135,7 +135,7 @@ export default function Inbox({ visible, onWaiting }: { visible: boolean; onWait
               <button key={c.id} className={`row ${c.id === active ? "active" : ""} ${c.status}`} onClick={() => { if (c.id !== active) { setThread({ id: "", messages: [] }); cursor.current = { id: "", last: 0 }; setActive(c.id); } }}>
                 <span className="avatar">{c.status === "ai" ? "✦" : c.status === "closed" ? "✓" : "●"}</span>
                 <span className="grow">
-                  <span className="line"><b>{c.contact || `بازدیدکننده ${c.id.slice(0, 5)}`}</b><small>{when(c.updated_at)}</small></span>
+                  <span className="line"><b>{c.name || c.contact || `بازدیدکننده ${c.id.slice(0, 5)}`}</b><small>{when(c.updated_at)}</small></span>
                   <span className="line"><span className="preview">{c.last}</span>{c.unread > 0 && c.id !== active && <em>{fa(c.unread)}</em>}</span>
                   <span className={`tag ${c.status}`}>{LABEL[c.status]}</span>
                 </span>
@@ -187,8 +187,9 @@ function Thread({ id, info, conv, messages, onChange, onBack }: {
       <header className="thread-head">
         <button className="btn icon back" onClick={onBack} aria-label="بازگشت"><Icon name="back" /></button>
         <div className="grow">
-          <b>{c?.contact || `بازدیدکننده ${id.slice(0, 5)}`}</b>
+          <b>{c?.name || c?.contact || `بازدیدکننده ${id.slice(0, 5)}`}</b>
           <small>{c ? LABEL[c.status] : ""}{c?.handoff_reason ? ` · ${c.handoff_reason}` : ""}</small>
+          {c?.name && c.contact && <a href={`tel:${c.contact}`} dir="ltr">{c.contact}</a>}
           {c?.page && /^https?:\/\//.test(c.page) && <a href={c.page} target="_blank" rel="noopener noreferrer">صفحهٔ کاربر ↗</a>}
         </div>
         {c?.status !== "ai" && <button className="btn" onClick={() => act(() => api(`conversations/${id}/status`, { status: "ai" }))}>سپردن به AI</button>}

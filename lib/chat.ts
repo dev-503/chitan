@@ -1,10 +1,12 @@
 import { bump, one, q, usageToday, type Conversation, type Message, type Role, type Status } from "./db";
 import { agentsOnline, settings } from "./settings";
 import { faqAnswer, retrieve } from "./search";
-import { wantsHuman } from "./text";
+import { normalize, wantsHuman } from "./text";
 import { streamReply, type AiResult } from "./ai";
-import { searchKey, scrubQuery, webSearch } from "./websearch";
+import { searchKey, scrubQuery, shouldSearch, webSearch } from "./websearch";
+import { sitemapList } from "./crawler";
 import { checkOutput, isAttack, safeStream } from "./guard";
+import { isStoreOnly } from "./websearch";
 import { allow } from "./ratelimit";
 import { aiConfig, aiError } from "./aiconfig";
 
@@ -82,35 +84,44 @@ export async function respond(id: string, text: string, emit: (event: string, da
       "SELECT * FROM (SELECT * FROM messages WHERE conversation_id=$1 ORDER BY id DESC LIMIT 8) h ORDER BY id", [id]);
     // سؤال قبلی کاربر هم در جستجو لحاظ می‌شود تا پرسش‌های دنباله‌دار گم نشوند
     const query = history.filter((m) => m.role === "user").slice(-2).map((m) => m.text).join(" ");
-    const ownSites = [s.sitemapUrl, ...s.allowedOrigins.split(/[\s,]+/)].filter(Boolean);
+    const ownSites = [...sitemapList(s.sitemapUrl), ...s.allowedOrigins.split(/[\s,]+/)].filter(Boolean);
     await bump("ai");
     try {
       const ai = await aiConfig();
-      const context = await retrieve(query);
+      const found = await retrieve(query);
+      const context = found.text;
       const deadline = Date.now() + 50_000;
       const key = s.webSearch ? (await searchKey()).key : "";
       const canSearch = !!key && (await usageToday("search")) < s.webDailyLimit;
 
-      // فقط کلمه‌های کامل و بررسی‌شده به کاربر استریم می‌شوند
       let streamed = false;
       const onText = safeStream(ownSites, (t) => { streamed = true; emit("delta", { t }); });
 
-      let result: AiResult = await streamReply(s, ai, { context, canSearch }, history, onText, deadline);
-      let searched = false;
-      if (result.action === "search" && canSearch) {
-        const term = scrubQuery(result.query);
-        if (term) {
-          emit("searching", {});
-          await bump("search");
-          const web = await webSearch(term, key).catch((e) => { console.error("[search]", e.message); return ""; });
-          if (web) {
-            searched = true;
-            // اگر پیش از جستجو متنی نمایش داده شده، پاسخ دوم فقط یک‌جا در پایان می‌آید
-            const next = streamed ? () => {} : safeStream(ownSites, (t) => emit("delta", { t }));
-            result = await streamReply(s, ai, { context, web }, history, next, deadline);
-          }
-        }
+      // جستجوی وب: همین‌جا و بدون انتظار برای درخواست مدل، وقتی پایگاه دانش کافی نیست یا سؤال فنی است
+      const found2: { web?: string } = {};
+      const lookup = async (term: string) => {
+        term = scrubQuery(term);
+        if (!term) return false;
+        emit("searching", {});
+        await bump("search");
+        const res = await webSearch(term, key).catch((e) => { console.error("[search]", e.message); return ""; });
+        if (res) found2.web = res;
+        return !!res;
+      };
+      // پرسش کوتاه و دنباله‌دار («چند وات است؟») با نام محصول پیدا شده کامل می‌شود
+      const topic = (found.product && text.length < 40 && /(^|\s)(این|آن|اون|همین)(\s|$)/.test(normalize(text)) ? `${found.product} ` : "") + text;
+      if (canSearch && shouldSearch(text, found.hits)) await lookup(topic);
+
+      const ask = (extra = 0) => streamReply(s, ai, { context, canSearch: canSearch && found2.web === undefined, web: found2.web }, history, onText, deadline, extra);
+      let result: AiResult = await ask();
+      // مدل استدلالی گاهی همهٔ توکن‌ها را برای «فکر کردن» مصرف می‌کند؛ یک بار با سقف بیشتر دوباره
+      if (result.action === "empty") result = await ask(1500);
+      // مدل خودش جستجو خواست، یا قصد داشت به کارشناس بدهد ولی هنوز در وب نگشته‌ایم
+      if (canSearch && found2.web === undefined && !streamed &&
+          (result.action === "search" || ((result.action === "handoff" || result.action === "empty") && !isStoreOnly(text)))) {
+        if (await lookup(result.action === "search" ? result.query : topic)) result = await ask();
       }
+      const searched = found2.web !== undefined;
       // اگر در این فاصله پشتیبان وارد شد، پاسخ AI دور ریخته می‌شود
       if ((await status()) !== "ai") return emit("reset", {});
       const output = result.text ? checkOutput(result.text, ownSites) : "";
@@ -122,7 +133,7 @@ export async function respond(id: string, text: string, emit: (event: string, da
       if (output) await reply(searched ? `${output}\n\nℹ️ توضیح فنی بر اساس جستجوی وب است.` : output);
       else emit("reset", {});
       // درخواست جستجوی اجرا نشده یا تکراری هم به کارشناس می‌رسد
-      if (result.action) await toHuman("هوش مصنوعی پاسخ را نمی‌دانست");
+      if (result.action) await toHuman(result.action === "empty" ? "پاسخی از مدل دریافت نشد" : "هوش مصنوعی پاسخ را نمی‌دانست");
     } catch (e) {
       console.error("[ai]", e instanceof Error ? e.message : e);
       emit("reset", {});
