@@ -110,7 +110,7 @@ export async function respond(id: string, text: string, emit: (event: string, da
       };
       // پرسش کوتاه و دنباله‌دار («چند وات است؟») با نام محصول پیدا شده کامل می‌شود
       const topic = (found.product && text.length < 40 && /(^|\s)(این|آن|اون|همین)(\s|$)/.test(normalize(text)) ? `${found.product} ` : "") + text;
-      if (canSearch && shouldSearch(text, found.hits)) await lookup(topic);
+      if (canSearch && shouldSearch(text, found.hits, context)) await lookup(topic);
 
       const ask = (extra = 0) => streamReply(s, ai, { context, canSearch: canSearch && found2.web === undefined, web: found2.web }, history, onText, deadline, extra);
       let result: AiResult = await ask();

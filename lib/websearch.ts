@@ -58,9 +58,16 @@ export const isStoreOnly = (text: string) => STORE_ONLY.test(text);
  * تصمیم هوشمند: وب وقتی لازم است که پایگاه دانش جوابی ندارد، یا پرسش فنی است
  * (دانش داخلی «چه محصولی دارید» را می‌گوید و وب «چه ویژگی‌ای دارد» را کامل می‌کند).
  */
-export function shouldSearch(text: string, kbHits: number) {
+/** کدهای مدل مثل hy320 یا Q5 که در دانش فروشگاه نیامده‌اند */
+export const missingModel = (text: string, context: string) => {
+  const ctx = context.toLowerCase();
+  return (text.match(/[a-z][a-z0-9-]*\d[a-z0-9-]*|\d+[a-z][a-z0-9-]*/gi) ?? []).some((m) => m.length >= 3 && !ctx.includes(m.toLowerCase()));
+};
+
+export function shouldSearch(text: string, kbHits: number, context = "") {
   const t = text.normalize("NFKC");
   if (t.trim().length < 6) return false;
+  if (missingModel(t, context)) return true; // مدل ناشناخته: بهتر است در وب خوانده شود
   if (STORE_ONLY.test(t) && !TECHNICAL.test(t)) return false;
   return kbHits === 0 || TECHNICAL.test(t);
 }
